@@ -595,6 +595,14 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 	}
 	case HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO: {
 		struct hfi_uncompressed_plane_actual_constraints_info *info = prop_data;
+		struct hfi_uncompressed_plane_actual_constraints_info *in = pdata;
+
+		/* The encoder sets its input constraints itself (P010 only). */
+		if (in->buffer_type == HFI_BUFFER_INPUT) {
+			*info = *in;
+			packet->shdr.hdr.size += sizeof(*info);
+			break;
+		}
 
 		info->buffer_type = HFI_BUFFER_OUTPUT2;
 		info->num_planes = 2;
@@ -964,8 +972,17 @@ static int iris_hfi_gen1_set_raw_format(struct iris_inst *inst, u32 plane)
 	} else {
 		pixelformat = inst->fmt_src->fmt.pix_mp.pixelformat;
 		fmt.buffer_type = HFI_BUFFER_INPUT;
-		fmt.format = pixelformat == V4L2_PIX_FMT_NV12 ?
-			HFI_COLOR_FORMAT_NV12 : HFI_COLOR_FORMAT_NV12_UBWC;
+		switch (pixelformat) {
+		case V4L2_PIX_FMT_NV12:
+			fmt.format = HFI_COLOR_FORMAT_NV12;
+			break;
+		case V4L2_PIX_FMT_P010:
+			fmt.format = HFI_COLOR_FORMAT_P010;
+			break;
+		default:
+			fmt.format = HFI_COLOR_FORMAT_NV12_UBWC;
+			break;
+		}
 		ret = hfi_gen1_set_property(inst, ptype, &fmt, sizeof(fmt));
 	}
 
@@ -991,6 +1008,33 @@ static int iris_hfi_gen1_set_format_constraints(struct iris_inst *inst, u32 plan
 
 	pconstraint.plane_format[1].stride_multiples = stride_multiples;
 	pconstraint.plane_format[1].max_stride = 8192;
+	pconstraint.plane_format[1].min_plane_buffer_height_multiple = 16;
+	pconstraint.plane_format[1].buffer_alignment = 256;
+
+	return hfi_gen1_set_property(inst, ptype, &pconstraint, sizeof(pconstraint));
+}
+
+/*
+ * P010 input gets explicit plane constraints, as downstream msm_vidc sends for
+ * it: a stride multiple of 256 bytes, scanlines aligned to 32 (Y) and 16 (UV).
+ * NV12 and QC08C input keep the firmware defaults.
+ */
+static int iris_hfi_gen1_set_enc_format_constraints(struct iris_inst *inst, u32 plane)
+{
+	const u32 ptype = HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO;
+	struct hfi_uncompressed_plane_actual_constraints_info pconstraint;
+
+	if (inst->fmt_src->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_P010)
+		return 0;
+
+	pconstraint.buffer_type = HFI_BUFFER_INPUT;
+	pconstraint.num_planes = 2;
+	pconstraint.plane_format[0].stride_multiples = 256;
+	pconstraint.plane_format[0].max_stride = IRIS_VENC_P010_MAX_WIDTH * 2;
+	pconstraint.plane_format[0].min_plane_buffer_height_multiple = 32;
+	pconstraint.plane_format[0].buffer_alignment = 256;
+	pconstraint.plane_format[1].stride_multiples = 256;
+	pconstraint.plane_format[1].max_stride = IRIS_VENC_P010_MAX_WIDTH * 2;
 	pconstraint.plane_format[1].min_plane_buffer_height_multiple = 16;
 	pconstraint.plane_format[1].buffer_alignment = 256;
 
@@ -1139,15 +1183,21 @@ static int iris_hfi_gen1_set_stride(struct iris_inst *inst, u32 plane)
 {
 	const u32 ptype = HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO;
 	struct hfi_uncompressed_plane_actual_info plane_actual_info;
+	u32 width = inst->fmt_src->fmt.pix_mp.width;
+	u32 stride;
+
+	/* In bytes; P010 has two bytes per sample and a 256-byte aligned stride. */
+	if (inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010)
+		stride = ALIGN(width * 2, 256);
+	else
+		stride = ALIGN(width, 128);
 
 	plane_actual_info.buffer_type = HFI_BUFFER_INPUT;
 	plane_actual_info.num_planes = 2;
-	plane_actual_info.plane_format[0].actual_stride =
-		ALIGN(inst->fmt_src->fmt.pix_mp.width, 128);
+	plane_actual_info.plane_format[0].actual_stride = stride;
 	plane_actual_info.plane_format[0].actual_plane_buffer_height =
 		ALIGN(inst->fmt_src->fmt.pix_mp.height, 32);
-	plane_actual_info.plane_format[1].actual_stride =
-		ALIGN(inst->fmt_src->fmt.pix_mp.width, 128);
+	plane_actual_info.plane_format[1].actual_stride = stride;
 	plane_actual_info.plane_format[1].actual_plane_buffer_height =
 		(ALIGN(inst->fmt_src->fmt.pix_mp.height, 32)) / 2;
 
@@ -1204,6 +1254,8 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 			iris_hfi_gen1_set_resolution},
 		{HFI_PROPERTY_PARAM_UNCOMPRESSED_FORMAT_SELECT,
 			iris_hfi_gen1_set_raw_format},
+		{HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO,
+			iris_hfi_gen1_set_enc_format_constraints},
 		{HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL,
 			iris_hfi_gen1_set_num_bufs},
 		{HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL,
