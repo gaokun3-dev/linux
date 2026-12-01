@@ -461,6 +461,8 @@ static void get_comm_cmdline(struct msm_gem_submit *submit, char **comm, char **
 	put_task_struct(task);
 }
 
+static void hangcheck_timer_reset(struct msm_gpu *gpu);
+
 static void recover_worker(struct kthread_work *work)
 {
 	struct msm_gpu *gpu = container_of(work, struct msm_gpu, recover_work);
@@ -471,20 +473,36 @@ static void recover_worker(struct kthread_work *work)
 	char *comm = NULL, *cmd = NULL;
 	unsigned int noreclaim_flag;
 	struct task_struct *task;
+	bool forced;
 	int i;
 
 	mutex_lock(&gpu->lock);
 
 	DRM_DEV_ERROR(dev->dev, "%s: hangcheck recover!\n", gpu->name);
 
+	forced = xchg(&gpu->force_recover, false);
+
 	submit = find_submit(cur_ring, cur_ring->memptrs->fence + 1);
 
 	/*
 	 * If the submit retired while we were waiting for the worker to run,
-	 * or waiting to acquire the gpu lock, then nothing more to do.
+	 * or waiting to acquire the gpu lock, then nothing more to do, unless
+	 * the GPU itself is wedged and has to be reset anyway.
 	 */
-	if (!submit)
+	if (!submit && !forced)
 		goto out_unlock;
+
+	if (!submit) {
+		DRM_DEV_ERROR(dev->dev, "%s: no pending submit on the active ring, resetting anyway\n",
+			      gpu->name);
+
+		noreclaim_flag = memalloc_noreclaim_save();
+		pm_runtime_get_sync(&gpu->pdev->dev);
+		msm_gpu_crashstate_capture(gpu, NULL, NULL, NULL, NULL);
+		memalloc_noreclaim_restore(noreclaim_flag);
+
+		goto reset;
+	}
 
 	/* Increment the fault counts */
 	submit->queue->faults++;
@@ -534,6 +552,7 @@ static void recover_worker(struct kthread_work *work)
 	kfree(cmd);
 	kfree(comm);
 
+reset:
 	/*
 	 * Update all the rings with the latest and greatest fence.. this
 	 * needs to happen after msm_rd_dump_submit() to ensure that the
@@ -548,7 +567,7 @@ static void recover_worker(struct kthread_work *work)
 		 * For the current (faulting?) ring/submit advance the fence by
 		 * one more to clear the faulting submit
 		 */
-		if (ring == cur_ring)
+		if (submit && ring == cur_ring)
 			ring->memptrs->fence = ++fence;
 
 		msm_update_fence(ring->fctx, fence);
@@ -557,6 +576,12 @@ static void recover_worker(struct kthread_work *work)
 	priv->disable_err_irq = false;
 
 	gpu->funcs->recover(gpu);
+
+	/*
+	 * A request that arrived while we were resetting (e.g. the preemption
+	 * timer firing meanwhile) has just been served by this reset.
+	 */
+	WRITE_ONCE(gpu->force_recover, false);
 
 	/* retire completed submits, plus the one that hung: */
 	retire_submits(gpu);
@@ -581,6 +606,9 @@ static void recover_worker(struct kthread_work *work)
 		}
 		spin_unlock_irqrestore(&ring->submit_lock, flags);
 	}
+
+	/* Replayed work bypasses msm_gpu_submit(), so watch it from here */
+	hangcheck_timer_reset(gpu);
 
 	pm_runtime_put(&gpu->pdev->dev);
 

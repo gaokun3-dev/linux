@@ -21,6 +21,8 @@ static void a6xx_preempt_timer(struct timer_list *t)
 		return;
 
 	dev_err(dev->dev, "%s: preemption timed out\n", gpu->name);
+	/* The ring being switched away from may be idle: reset regardless */
+	WRITE_ONCE(gpu->force_recover, true);
 	kthread_queue_work(gpu->worker, &gpu->recover_work);
 }
 
@@ -103,6 +105,7 @@ void a6xx_preempt_irq(struct msm_gpu *gpu)
 		set_preempt_state(a6xx_gpu, PREEMPT_FAULTED);
 		dev_err(dev->dev, "%s: Preemption failed to complete\n",
 			gpu->name);
+		WRITE_ONCE(gpu->force_recover, true);
 		kthread_queue_work(gpu->worker, &gpu->recover_work);
 		return;
 	}
@@ -136,6 +139,9 @@ void a6xx_preempt_hw_init(struct msm_gpu *gpu)
 	/* No preemption if we only have one ring */
 	if (gpu->nr_rings == 1)
 		return;
+
+	/* A preemption pending before the reset must not time out after it */
+	timer_delete_sync(&a6xx_gpu->preempt_timer);
 
 	for (i = 0; i < gpu->nr_rings; i++) {
 		struct a6xx_preempt_record *record_ptr = a6xx_gpu->preempt[i];
