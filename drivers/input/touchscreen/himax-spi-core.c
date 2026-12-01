@@ -434,11 +434,14 @@ static void himax_mcu_ic_reset(struct himax_ts_data *ts, bool int_off)
 }
 
 /**
- * sense_off: stop MCU
- * 1. request FW to stop
- * 2. enter safe mode (and reset TCON for some ICs).
+ * himax_sense_off() - stop the touch MCU
+ * @ts: driver state
+ * @check_en: read back and confirm that the firmware really stopped
  *
- * @check_en: confirm if the FW is stopped
+ * Asks the firmware to stop, then enters safe mode (which also resets TCON
+ * on some ICs).
+ *
+ * Return: 0 on success, negative errno otherwise.
  */
 static int himax_sense_off(struct himax_ts_data *ts, bool check_en)
 {
@@ -528,11 +531,11 @@ static int hx83102j_sense_off(struct himax_ts_data *ts, bool check_en)
 }
 
 /**
- * @sw_reset: true for software reset, false for hardware reset
- *     true: write IC to leave safe mode
- *     false: pin reset
+ * himax_sense_on() - restart the touch MCU on its firmware
+ * @ts: driver state
+ * @sw_reset: %true writes the IC to leave safe mode, %false pin-resets it
  *
- * make MCU restart running the FW
+ * Return: 0 on success, negative errno otherwise.
  */
 static int himax_sense_on(struct himax_ts_data *ts, bool sw_reset)
 {
