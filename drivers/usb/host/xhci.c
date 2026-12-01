@@ -944,6 +944,37 @@ static bool xhci_pending_portevent(struct xhci_hcd *xhci)
 }
 
 /*
+ * A device can signal remote wakeup after usbcore suspended its USB2 port.
+ * Only GetPortStatus from the hub driver or a root hub resume writes U0 for
+ * that, and neither runs during system suspend: the port stays in Resume.
+ * Only look at ports suspended by usbcore or by bus suspend, so that a port
+ * that is stuck in Resume for another reason can't block suspend for good.
+ */
+static bool xhci_port_resuming(struct xhci_hcd *xhci)
+{
+	struct xhci_hub *rhub = &xhci->usb2_rhub;
+	struct xhci_bus_state *bus_state = &rhub->bus_state;
+	u32 portsc;
+	int i;
+
+	for (i = 0; i < rhub->num_ports; i++) {
+		if (!(bus_state->suspended_ports & BIT(i)) &&
+		    !test_bit(i, &bus_state->bus_suspended))
+			continue;
+
+		portsc = xhci_portsc_readl(rhub->ports[i]);
+		if ((portsc & PORT_CONNECT) &&
+		    (portsc & PORT_PLS_MASK) == XDEV_RESUME) {
+			xhci_info(xhci, "port %d-%d resuming, aborting suspend\n",
+				  rhub->hcd->self.busnum, i + 1);
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
  * Stop HC (not bus-specific)
  *
  * This is called when the machine transition into S3/S4 mode.
@@ -977,6 +1008,16 @@ int xhci_suspend(struct xhci_hcd *xhci, bool do_wakeup)
 	if (hcd->state != HC_STATE_SUSPENDED ||
 	    (xhci->shared_hcd && xhci->shared_hcd->state != HC_STATE_SUSPENDED))
 		return -EINVAL;
+
+	/*
+	 * Halting the controller now would leave such a port in Resume across
+	 * system sleep, and not every host gets it back afterwards. Fail the
+	 * suspend instead; the resume of the port is then completed while the
+	 * system resumes. This doesn't depend on do_wakeup: the device was armed
+	 * by usbcore, and the port state is what matters.
+	 */
+	if (HCD_HW_ACCESSIBLE(hcd) && xhci_port_resuming(xhci))
+		return -EBUSY;
 
 	/* Clear root port wake on bits if wakeup not allowed. */
 	xhci_disable_hub_port_wake(xhci, &xhci->usb3_rhub, do_wakeup);
