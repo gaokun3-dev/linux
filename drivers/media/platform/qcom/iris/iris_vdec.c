@@ -3,6 +3,7 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/moduleparam.h>
 #include <linux/soc/qcom/ubwc.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
@@ -371,9 +372,32 @@ void iris_vdec_src_change(struct iris_inst *inst)
 	v4l2_event_queue_fh(&inst->fh, &event);
 }
 
+/*
+ * v4l2_codec2 seeks by streaming off CAPTURE, then OUTPUT, then streaming both
+ * back on. Upstream gen1 turns the OUTPUT streamoff into STOP +
+ * RELEASE_RESOURCES and the streamon into a full reconfiguration plus LOAD_RESOURCES + START
+ * in the same session; the sc8280xp firmware then asserts (video_decoder_utils.c:3056)
+ * as the output properties arrive.
+ *   1  (default) like venus vdec_stop_output()/vdec_start_output(): flush, keep the session
+ *      loaded and started, and on streamon send neither properties nor internal buffers again
+ *   0  upstream
+ */
+unsigned int iris_seek_mode = 1;
+module_param_named(seek_mode, iris_seek_mode, uint, 0644);
+MODULE_PARM_DESC(seek_mode, "gaokun3: decoder seek (OUTPUT streamoff after CAPTURE streamoff): 1 flush and continue like venus (default), 0 upstream STOP + restart");
+
 int iris_vdec_streamon_input(struct iris_inst *inst)
 {
 	int ret;
+
+	if (inst->seek_resume) {
+		/* seek_mode=1: the session was only flushed, nothing to set up again */
+		inst->frame_counter = 0;
+		ret = iris_process_streamon_input(inst);
+		if (!ret && inst->state == IRIS_INST_STREAMING)
+			inst->seek_resume = false;
+		return ret;
+	}
 
 	ret = iris_set_properties(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 	if (ret)
@@ -407,9 +431,12 @@ int iris_vdec_streamon_output(struct iris_inst *inst)
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
 	int ret;
 
-	ret = hfi_ops->session_set_config_params(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-	if (ret)
-		return ret;
+	/* seek_mode=1: the output port is configured and running, only the DPBs go back */
+	if (!inst->seek_resume) {
+		ret = hfi_ops->session_set_config_params(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+		if (ret)
+			return ret;
+	}
 
 	iris_get_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 
@@ -428,6 +455,9 @@ int iris_vdec_streamon_output(struct iris_inst *inst)
 	ret = iris_queue_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	if (ret)
 		goto error;
+
+	if (inst->state == IRIS_INST_STREAMING)
+		inst->seek_resume = false;
 
 	return ret;
 

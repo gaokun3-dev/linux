@@ -19,6 +19,12 @@
 
 struct iris_hfi_session_ops;
 
+/*
+ * Controls how a decoder seek (v4l2_codec2 flush: CAPTURE then OUTPUT streamoff,
+ * then both streamon) is carried out; see iris_vdec.c.
+ */
+extern unsigned int iris_seek_mode;
+
 /**
  * struct iris_inst - holds per video instance parameters
  *
@@ -106,6 +112,7 @@ struct iris_inst {
 	bool				last_buffer_dequeued;
 	bool				src_change_subscribed;
 	bool				seq_event_seen;
+	bool				seek_resume;
 	u64				last_buf_ns;
 	u32				frame_counter;
 	u32				frame_rate;
