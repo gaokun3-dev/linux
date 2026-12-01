@@ -100,10 +100,12 @@ struct iris_buffer {
 	u64				timestamp;
 	enum iris_buffer_attributes	attr;
 	/* Encoder ARP routed through the CP non-pixel bank (SC8280XP): the main
-	 * iris DMA address to restore on free, and the phys assigned to VMID 0xb.
+	 * iris DMA address to restore on free, the phys assigned to VMID 0xb,
+	 * and the slot of the CP non-pixel window it is mapped at.
 	 */
 	dma_addr_t			cp_dma;
 	phys_addr_t			cp_phys;
+	int				cp_slot;
 };
 
 struct iris_buffers {
