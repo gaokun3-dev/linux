@@ -243,6 +243,13 @@ err_vdev_release:
 	return ret;
 }
 
+static void iris_remove_cpu_latency_req(void *data)
+{
+	struct iris_core *core = data;
+
+	cpu_latency_qos_remove_request(&core->cpu_latency_req);
+}
+
 static void iris_remove(struct platform_device *pdev)
 {
 	struct iris_core *core;
@@ -310,6 +317,25 @@ static int iris_probe(struct platform_device *pdev)
 	core->ubwc_cfg = qcom_ubwc_config_get_data();
 	if (IS_ERR(core->ubwc_cfg))
 		return PTR_ERR(core->ubwc_cfg);
+
+	/*
+	 * On SC8280XP the video hardware stalls mid-frame (firmware: "VCODEC HW
+	 * is hung", BSE/VPP watchdog) when the CPU cluster enters its deepest
+	 * idle state, the AOSS-level collapse (PSCI 0x4100c344, entry + exit
+	 * latency 9825 us), while a frame is in flight. The firmware then resets
+	 * the hardware and later sessions fault. A cluster state that collapses
+	 * only the APSS (0x41000044, 5800 us) does not trigger it, and Windows
+	 * keeps the platform out of the AOSS-level state while video is active.
+	 * Keep the cluster out of anything deeper than the APSS-only collapse
+	 * while the core is powered.
+	 */
+	if (of_device_is_compatible(dev->of_node, "qcom,sc8280xp-iris")) {
+		core->cpu_latency_us = 7000;
+		cpu_latency_qos_add_request(&core->cpu_latency_req, PM_QOS_DEFAULT_VALUE);
+		ret = devm_add_action_or_reset(dev, iris_remove_cpu_latency_req, core);
+		if (ret)
+			return ret;
+	}
 
 	ret = devm_request_threaded_irq(core->dev, core->irq, iris_hfi_isr,
 					iris_hfi_isr_handler,
