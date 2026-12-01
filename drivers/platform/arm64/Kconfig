@@ -69,6 +69,22 @@ config EC_HUAWEI_GAOKUN
 
 	  Say M or Y here to include this support.
 
+config HUAWEI_GAOKUN3_CAMERA_PROBER
+	tristate "Huawei Matebook E Go camera module prober"
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on OF
+	depends on I2C
+	select OF_DYNAMIC
+	help
+	  Say Y here to enable the camera module prober for the Huawei
+	  Matebook E Go. The tablet is built with one of two front and one
+	  of two rear camera modules, all of which its device tree
+	  describes. The driver powers each camera connector and enables
+	  the module that answers, so that only that module's sensor
+	  driver probes.
+
+	  Say M or Y here to include this support.
+
 config EC_LENOVO_YOGA_C630
 	tristate "Lenovo Yoga C630 Embedded Controller driver"
 	depends on ARCH_QCOM || COMPILE_TEST
