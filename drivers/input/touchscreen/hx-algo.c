@@ -1278,11 +1278,15 @@ static void hx_edge_compensate(struct hx_algo *algo, struct hx_contact *ct)
 		ct->x = max_t(s32, ct->x - push, 0);
 	}
 
-	/* Right boundary: distance from last col center */
+	/*
+	 * Right boundary: distance from last col center.  The push stops
+	 * at the last Q8 position of the grid: one further would report one
+	 * past the axis maximum, and Android ignores a touch while it is there.
+	 */
 	dist = (HX_COLS - 1) * 256 + 128 - ct->x;
 	if (dist < blend) {
 		push = push_max * (blend - dist) / blend;
-		ct->x = min_t(s32, ct->x + push, (HX_COLS - 1) * 256 + 256);
+		ct->x = min_t(s32, ct->x + push, HX_COLS * 256 - 1);
 	}
 
 	/* Top boundary */
@@ -1296,7 +1300,7 @@ static void hx_edge_compensate(struct hx_algo *algo, struct hx_contact *ct)
 	dist = (HX_ROWS - 1) * 256 + 128 - ct->y;
 	if (dist < blend) {
 		push = push_max * (blend - dist) / blend;
-		ct->y = min_t(s32, ct->y + push, (HX_ROWS - 1) * 256 + 256);
+		ct->y = min_t(s32, ct->y + push, HX_ROWS * 256 - 1);
 	}
 }
 
