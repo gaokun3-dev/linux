@@ -160,6 +160,7 @@
 #define HFI_LTR_MODE_PERIODIC			0x2
 
 #define HFI_PROPERTY_PARAM_VENC_LTRMODE				0x200501c
+#define HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO		0x200501d
 #define HFI_PROPERTY_PARAM_VENC_MAX_NUM_B_FRAMES		0x2005020
 #define HFI_PROPERTY_PARAM_VENC_HIER_P_MAX_NUM_ENH_LAYER	0x2005026
 #define HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE			0x2006001
@@ -511,6 +512,24 @@ struct hfi_max_num_b_frames {
 struct hfi_intra_period {
 	u32 pframes;
 	u32 bframes;
+};
+
+/* VUI video_format "unspecified" */
+#define HFI_VIDEO_FORMAT_UNSPECIFIED	5
+
+/*
+ * VUI video signal type: enable sets video_signal_type_present_flag and
+ * color_description sets colour_description_present_flag. The colour codes
+ * are those of ISO/IEC 23091-2 (enum hfi_color_primaries and friends).
+ */
+struct hfi_video_signal_metadata {
+	u32 enable;
+	u32 video_format;
+	u32 video_full_range;
+	u32 color_description;
+	u32 color_primaries;
+	u32 transfer_characteristics;
+	u32 matrix_coeffs;
 };
 
 struct hfi_event_data {

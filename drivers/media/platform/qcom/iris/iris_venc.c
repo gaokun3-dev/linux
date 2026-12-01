@@ -213,6 +213,38 @@ int iris_venc_enum_fmt(struct iris_inst *inst, struct v4l2_fmtdesc *f)
 	return 0;
 }
 
+/*
+ * The encoder does no colour conversion: the client describes the raw frames
+ * on OUTPUT, the stream carries that description, and CAPTURE reports it.
+ */
+static void iris_venc_set_colorimetry(struct v4l2_pix_format_mplane *pixmp,
+				      const struct v4l2_pix_format_mplane *src)
+{
+	pixmp->colorspace = src->colorspace;
+	pixmp->xfer_func = src->xfer_func;
+	pixmp->ycbcr_enc = src->ycbcr_enc;
+	pixmp->quantization = src->quantization;
+}
+
+static void iris_venc_check_colorimetry(struct v4l2_pix_format_mplane *pixmp)
+{
+	/* As v4l_sanitize_colorspace(): no colorspace, no colorimetry. */
+	if (pixmp->colorspace >= V4L2_COLORSPACE_LAST ||
+	    pixmp->colorspace == V4L2_COLORSPACE_BT878) {
+		pixmp->colorspace = V4L2_COLORSPACE_DEFAULT;
+		pixmp->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+		pixmp->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+		pixmp->quantization = V4L2_QUANTIZATION_DEFAULT;
+		return;
+	}
+	if (pixmp->xfer_func >= V4L2_XFER_FUNC_LAST)
+		pixmp->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+	if (pixmp->ycbcr_enc >= V4L2_YCBCR_ENC_LAST)
+		pixmp->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	if (pixmp->quantization > V4L2_QUANTIZATION_LIM_RANGE)
+		pixmp->quantization = V4L2_QUANTIZATION_DEFAULT;
+}
+
 int iris_venc_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 {
 	struct v4l2_pix_format_mplane *pixmp = &f->fmt.pix_mp;
@@ -232,6 +264,7 @@ int iris_venc_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		/* The P010 plane constraints allow a stride of 8192 bytes at most. */
 		if (pixmp->pixelformat == V4L2_PIX_FMT_P010)
 			pixmp->width = min(pixmp->width, IRIS_VENC_P010_MAX_WIDTH);
+		iris_venc_check_colorimetry(pixmp);
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
 		if (!supported) {
@@ -240,6 +273,7 @@ int iris_venc_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 			f->fmt.pix_mp.height = f_inst->fmt.pix_mp.height;
 			f->fmt.pix_mp.pixelformat = f_inst->fmt.pix_mp.pixelformat;
 		}
+		iris_venc_set_colorimetry(pixmp, &inst->fmt_src->fmt.pix_mp);
 		break;
 	default:
 		return -EINVAL;
@@ -314,13 +348,7 @@ static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
 	fmt->fmt.pix_mp.plane_fmt[0].bytesperline = 0;
 	fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_OUTPUT);
 
-	if (f->fmt.pix_mp.colorspace != V4L2_COLORSPACE_DEFAULT &&
-	    f->fmt.pix_mp.colorspace != V4L2_COLORSPACE_REC709)
-		f->fmt.pix_mp.colorspace = V4L2_COLORSPACE_DEFAULT;
-	fmt->fmt.pix_mp.colorspace = f->fmt.pix_mp.colorspace;
-	fmt->fmt.pix_mp.xfer_func = f->fmt.pix_mp.xfer_func;
-	fmt->fmt.pix_mp.ycbcr_enc = f->fmt.pix_mp.ycbcr_enc;
-	fmt->fmt.pix_mp.quantization = f->fmt.pix_mp.quantization;
+	iris_venc_set_colorimetry(&fmt->fmt.pix_mp, &inst->fmt_src->fmt.pix_mp);
 
 	inst->buffers[BUF_OUTPUT].min_count = iris_vpu_buf_count(inst, BUF_OUTPUT);
 	inst->buffers[BUF_OUTPUT].size = fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
@@ -354,18 +382,12 @@ static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
 		fmt->fmt.pix_mp.plane_fmt[0].bytesperline = ALIGN(f->fmt.pix_mp.width, 128);
 	fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_INPUT);
 
-	fmt->fmt.pix_mp.colorspace = f->fmt.pix_mp.colorspace;
-	fmt->fmt.pix_mp.xfer_func = f->fmt.pix_mp.xfer_func;
-	fmt->fmt.pix_mp.ycbcr_enc = f->fmt.pix_mp.ycbcr_enc;
-	fmt->fmt.pix_mp.quantization = f->fmt.pix_mp.quantization;
+	iris_venc_set_colorimetry(&fmt->fmt.pix_mp, &f->fmt.pix_mp);
 
 	output_fmt = inst->fmt_dst;
 	output_fmt->fmt.pix_mp.width = fmt->fmt.pix_mp.width;
 	output_fmt->fmt.pix_mp.height = fmt->fmt.pix_mp.height;
-	output_fmt->fmt.pix_mp.colorspace = fmt->fmt.pix_mp.colorspace;
-	output_fmt->fmt.pix_mp.xfer_func = fmt->fmt.pix_mp.xfer_func;
-	output_fmt->fmt.pix_mp.ycbcr_enc = fmt->fmt.pix_mp.ycbcr_enc;
-	output_fmt->fmt.pix_mp.quantization = fmt->fmt.pix_mp.quantization;
+	iris_venc_set_colorimetry(&output_fmt->fmt.pix_mp, &fmt->fmt.pix_mp);
 
 	inst->buffers[BUF_INPUT].min_count = iris_vpu_buf_count(inst, BUF_INPUT);
 	inst->buffers[BUF_INPUT].size = fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
