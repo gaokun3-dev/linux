@@ -163,6 +163,7 @@
 #define HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO		0x200501d
 #define HFI_PROPERTY_PARAM_VENC_MAX_NUM_B_FRAMES		0x2005020
 #define HFI_PROPERTY_PARAM_VENC_HIER_P_MAX_NUM_ENH_LAYER	0x2005026
+#define HFI_PROPERTY_PARAM_VENC_HDR10_PQ_SEI			0x2005036
 #define HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE			0x2006001
 #define HFI_PROPERTY_CONFIG_VENC_INTRA_PERIOD			0x2006003
 #define HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME		0x2006004
@@ -530,6 +531,29 @@ struct hfi_video_signal_metadata {
 	u32 color_primaries;
 	u32 transfer_characteristics;
 	u32 matrix_coeffs;
+};
+
+/*
+ * HEVC mastering display colour volume and content light level SEI payloads,
+ * in the units of the SEI messages (and of the V4L2 HDR10 controls).
+ */
+struct hfi_mastering_display_colour_sei_payload {
+	u32 display_primaries_x[3];
+	u32 display_primaries_y[3];
+	u32 white_point_x;
+	u32 white_point_y;
+	u32 max_display_mastering_luminance;
+	u32 min_display_mastering_luminance;
+};
+
+struct hfi_content_light_level_sei_payload {
+	u32 max_content_light;
+	u32 max_pic_average_light;
+};
+
+struct hfi_hdr10_pq_sei {
+	struct hfi_mastering_display_colour_sei_payload mastering;
+	struct hfi_content_light_level_sei_payload cll;
 };
 
 struct hfi_event_data {
