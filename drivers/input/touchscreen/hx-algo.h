@@ -93,6 +93,15 @@ struct hx_track {
 	u8   missed;
 	u8   debounce;
 	u8   palm;
+	/*
+	 * Anchor lock (track_tap_radius): until the track has moved more than
+	 * track_tap_radius from where it was first reported (debounce reaching
+	 * 0), that down position is reported instead of x/y.  Matching and
+	 * prediction still use x/y.
+	 */
+	bool anchored;
+	s32  anchor_x;
+	s32  anchor_y;
 };
 
 /*
@@ -273,6 +282,8 @@ struct hx_algo {
 	bool track_active_guard;   /* kill stray tracks before 1st stable  */
 	u8   track_start_debounce; /* frames to confirm touch_active       */
 	s32  track_jump_dist2;     /* position jump → force lift+repress   */
+	s32  track_tap_radius;     /* hold the down position until the     */
+				   /* track moves this far (0 = off)       */
 
 	/* ---- Diagnostics ---- */
 	struct hx_stats  stats;
@@ -311,6 +322,31 @@ void hx_expand_and_resolve(struct hx_algo *algo,
 			    struct input_mt_pos *pos, int *cnt);
 
 /* Phase 3A: greedy tracker update (with velocity prediction) */
+/*
+ * The position to report for a track: its down position while the anchor
+ * lock holds, its measured position otherwise.
+ *
+ * A finger that taps without moving still drifts as it lifts: the contact
+ * shrinks and weakens over the last one or two frames and its centroid
+ * moves 5-10 units on its own.  Unity starts a drag at 10 px, so a tap on a
+ * scrolling list arrives as a scroll.  Holding the down position until the
+ * touch has really moved keeps such taps still; a flick moves tens of units
+ * in its first frame and is released at once, and a released track reports
+ * every position as measured, so slides are not delayed or stepped.
+ */
+static inline void hx_track_report_pos(const struct hx_algo *algo,
+				       const struct hx_track *trk,
+				       s32 *x, s32 *y)
+{
+	if (algo->track_tap_radius > 0 && trk->anchored) {
+		*x = trk->anchor_x;
+		*y = trk->anchor_y;
+	} else {
+		*x = trk->x;
+		*y = trk->y;
+	}
+}
+
 void hx_track_contacts(struct hx_algo *algo,
 		       struct input_mt_pos *det, int det_cnt);
 
