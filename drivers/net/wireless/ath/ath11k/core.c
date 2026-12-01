@@ -2377,9 +2377,9 @@ static int ath11k_core_reconfigure_on_crash(struct ath11k_base *ab)
 	clear_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 
 	/*
-	 * On failure the HAL stays as it is: the next recovery clears and
-	 * reuses it like this one did, and it is freed when the device goes
-	 * away.
+	 * On failure the HAL stays as it is, with the rings that weren't set
+	 * up again cleared: the next recovery tears down around them and reuses
+	 * it like this one did, and it is freed when the device goes away.
 	 */
 	ret = ath11k_core_qmi_firmware_ready(ab);
 	if (ret)
@@ -2555,10 +2555,10 @@ static void ath11k_core_end_reset_without_restart(struct ath11k_base *ab)
 			return;
 	}
 
-	atomic_dec(&ab->reset_count);
-	complete(&ab->reset_complete);
 	ab->is_reset = false;
 	__pm_relax(ab->recovery_ws);
+	atomic_dec(&ab->reset_count);
+	complete(&ab->reset_complete);
 }
 
 static void ath11k_core_restart(struct work_struct *work)
@@ -2725,6 +2725,8 @@ void ath11k_core_schedule_reset(struct ath11k_base *ab)
 
 	set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 	wake_up(&ab->wmi_ab.tx_credits_wq);
+	/* A restart waiting for this firmware has nothing to wait for now. */
+	complete_all(&ab->reconfigure_complete);
 	for (i = 0; i < ab->num_radios; i++) {
 		ar = ab->pdevs[i].ar;
 		if (!ar)

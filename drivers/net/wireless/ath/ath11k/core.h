@@ -73,7 +73,11 @@ extern bool ath11k_ftm_mode;
 #define ATH11K_RESET_LOOP_MAX 6
 /* Past the free ones, the time from one reset to the next, doubling. */
 #define ATH11K_RESET_LOOP_BACKOFF_SEC 30
-#define ATH11K_RECONFIGURE_TIMEOUT_HZ (10 * HZ)
+/*
+ * A device that doesn't clear the MHI reset takes the 20 s of the MHI timeout,
+ * more with the polling, to power down, before the firmware can come back.
+ */
+#define ATH11K_RECONFIGURE_TIMEOUT_HZ (60 * HZ)
 #define ATH11K_RECOVER_START_TIMEOUT_HZ (20 * HZ)
 #define ATH11K_RECOVERY_WAKEUP_MS (60 * MSEC_PER_SEC)
 #define ATH11K_RECOVERY_SETTLE_MS (10 * MSEC_PER_SEC)
