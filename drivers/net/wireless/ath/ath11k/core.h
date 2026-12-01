@@ -76,8 +76,9 @@ extern bool ath11k_ftm_mode;
 /*
  * A device that doesn't clear the MHI reset takes the 20 s of the MHI timeout,
  * more with the polling, to power down, before the firmware can come back.
+ * mac80211 holds the rtnl lock meanwhile.
  */
-#define ATH11K_RECONFIGURE_TIMEOUT_HZ (60 * HZ)
+#define ATH11K_RECONFIGURE_TIMEOUT_HZ (40 * HZ)
 #define ATH11K_RECOVER_START_TIMEOUT_HZ (20 * HZ)
 #define ATH11K_RECOVERY_WAKEUP_MS (60 * MSEC_PER_SEC)
 #define ATH11K_RECOVERY_SETTLE_MS (10 * MSEC_PER_SEC)
