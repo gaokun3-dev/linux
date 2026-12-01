@@ -14,6 +14,7 @@
 
 #include "iris_core.h"
 #include "iris_ctrls.h"
+#include "iris_instance.h"
 #include "iris_vidc.h"
 
 static int iris_init_icc(struct iris_core *core)
@@ -261,6 +262,12 @@ static void iris_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&core->sys_error_handler);
 
 	iris_core_deinit(core);
+	/*
+	 * A failed warm boot in iris_core_deinit() schedules a reload, and the
+	 * IRQ thread can still schedule one for a SYS_ERROR it was handling
+	 * meanwhile. Disable the work so that none runs after remove.
+	 */
+	disable_delayed_work_sync(&core->sys_error_handler);
 
 	video_unregister_device(core->vdev_dec);
 	video_unregister_device(core->vdev_enc);
@@ -442,6 +449,7 @@ exit:
 static int __maybe_unused iris_pm_resume(struct device *dev)
 {
 	struct iris_core *core;
+	struct iris_inst *inst;
 	int ret = 0;
 
 	core = dev_get_drvdata(dev);
@@ -451,6 +459,18 @@ static int __maybe_unused iris_pm_resume(struct device *dev)
 		goto exit;
 
 	ret = iris_hfi_pm_resume(core);
+	if (ret) {
+		/*
+		 * The firmware did not come back from power collapse. Nothing
+		 * else reloads it, so every later resume would try the same
+		 * warm boot again. Reload it, as after a firmware crash.
+		 */
+		dev_err(core->dev, "warm boot failed, reloading the firmware\n");
+		core->state = IRIS_CORE_ERROR;
+		list_for_each_entry(inst, &core->instances, list)
+			iris_inst_change_state(inst, IRIS_INST_ERROR);
+		schedule_delayed_work(&core->sys_error_handler, msecs_to_jiffies(10));
+	}
 	pm_runtime_mark_last_busy(core->dev);
 
 exit:
