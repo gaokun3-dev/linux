@@ -71,6 +71,8 @@ struct qcom_ubwc_cfg_data;
  * @message_queue: shared interface queue to receive responses from firmware
  * @debug_queue: shared interface queue to receive debug info from firmware
  * @lock: a lock for this strucure
+ * @init_lock: serialises loading and unloading the firmware, including the
+ *	       wait for SYS_INIT_DONE; taken before @lock
  * @response_packet: a pointer to response packet from fw to driver
  * @header_id: id of packet header
  * @packet_id: id of packet
@@ -119,6 +121,7 @@ struct iris_core {
 	struct iris_iface_q_info		message_queue;
 	struct iris_iface_q_info		debug_queue;
 	struct mutex				lock; /* lock for core related operations */
+	struct mutex				init_lock; /* serialises firmware load and unload */
 	u8					*response_packet;
 	u32					header_id;
 	u32					packet_id;
@@ -139,5 +142,6 @@ struct iris_core {
 
 int iris_core_init(struct iris_core *core);
 void iris_core_deinit(struct iris_core *core);
+void iris_core_recover(struct iris_core *core);
 
 #endif
