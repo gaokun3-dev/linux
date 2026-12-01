@@ -93,8 +93,12 @@ void hx_algo_init_defaults(struct hx_algo *algo)
 	algo->track_start_debounce = 2;
 	algo->track_jump_dist2     = 0;  /* disabled by default */
 	algo->track_tap_radius     = 20;   /* ~2 mm */
+	algo->track_tap_speed      = 15;   /* ~1.5 mm in one frame */
+	algo->track_tap_hard       = 22;   /* ~2.3 mm */
+	algo->track_tap_fall       = 50;
+	algo->track_tap_snap       = true;
 	algo->track_filter_mincutoff = 1000;  /* 1 Hz at rest */
-	algo->track_filter_beta      = 15;
+	algo->track_filter_beta      = 30;
 	algo->track_filter_dcutoff   = 30000;
 }
 
@@ -2168,6 +2172,15 @@ static void hx_filter_reset(struct hx_track *trk)
 	trk->fvy = 0;
 }
 
+/* Start the filter from where the contact is now, moving as it is moving. */
+static void hx_filter_snap(struct hx_track *trk)
+{
+	trk->fx = trk->x << 8;
+	trk->fy = trk->y << 8;
+	trk->fvx = trk->vx * HX_FILTER_HZ;
+	trk->fvy = trk->vy * HX_FILTER_HZ;
+}
+
 static void hx_filter_update(const struct hx_algo *algo, struct hx_track *trk)
 {
 	s32 ex = (trk->x << 8) - trk->fx;
@@ -2187,6 +2200,41 @@ static void hx_filter_update(const struct hx_algo *algo, struct hx_track *trk)
 			    (s64)max(algo->track_filter_beta, 0) * speed);
 	trk->fx += ((s64)a * ex + (1 << 15)) >> 16;
 	trk->fy += ((s64)a * ey + (1 << 15)) >> 16;
+}
+
+/*
+ * Has an anchored track started to move?  A radius alone has to clear the jump
+ * of a tap's centroid as the finger lifts, and so holds a flick back until it
+ * has gone that far.  Two things tell the two apart.  The lifting centroid
+ * jumps while the signal collapses: under track_tap_fall percent of the touch's
+ * peak only track_tap_hard releases.  And once the landing has settled a tap
+ * stays put, so a single step of track_tap_speed units is the finger moving.
+ */
+static bool hx_track_left_anchor(const struct hx_algo *algo,
+				 const struct hx_track *trk)
+{
+	s64 ax = trk->x - trk->ref_x;
+	s64 ay = trk->y - trk->ref_y;
+	s64 d2 = ax * ax + ay * ay;
+	s64 r = algo->track_tap_radius;
+	s64 hard = max_t(s64, algo->track_tap_hard, r);
+	s64 v = algo->track_tap_speed;
+
+	if (r <= 0 || d2 > hard * hard)
+		return true;
+	if (algo->track_tap_fall > 0 &&
+	    (s64)trk->signal_sum * 100 < (s64)algo->track_tap_fall * trk->sig_peak)
+		return false;
+	return d2 > r * r ||
+	       (v > 0 && (s64)trk->vx * trk->vx + (s64)trk->vy * trk->vy >= v * v);
+}
+
+/* The touch moves: from here on it reports the contact, not the down position. */
+static void hx_track_unanchor(const struct hx_algo *algo, struct hx_track *trk)
+{
+	trk->anchored = false;
+	if (algo->track_tap_snap && algo->track_filter_mincutoff > 0)
+		hx_filter_snap(trk);
 }
 
 /*
@@ -2340,6 +2388,7 @@ void hx_track_contacts(struct hx_algo *algo,
 		trk->missed = 0;
 		if (m->det_idx < algo->contact_count)
 			trk->signal_sum = algo->contacts[m->det_idx].signal_sum;
+		trk->sig_peak = max(trk->sig_peak, trk->signal_sum);
 		if (trk->age < U8_MAX)
 			trk->age++;
 		if (trk->debounce > 0) {
@@ -2366,24 +2415,18 @@ void hx_track_contacts(struct hx_algo *algo,
 			 * moved more than twice the radius, which is the
 			 * finger, not the contact.
 			 */
+			hx_filter_update(algo, trk);
 			if (ax * ax + ay * ay > r2 * r2) {
-				trk->anchored = false;
+				hx_track_unanchor(algo, trk);
 			} else {
 				trk->ref_x = trk->x;
 				trk->ref_y = trk->y;
 			}
-			hx_filter_update(algo, trk);
 		} else {
-			if (trk->anchored) {
-				s64 ax = trk->x - trk->ref_x;
-				s64 ay = trk->y - trk->ref_y;
-				s64 r  = algo->track_tap_radius;
-
-				/* Released for good once it moves; also when the lock is off. */
-				if (r <= 0 || ax * ax + ay * ay > r * r)
-					trk->anchored = false;
-			}
 			hx_filter_update(algo, trk);
+			/* Released for good once it moves; also when the lock is off. */
+			if (trk->anchored && hx_track_left_anchor(algo, trk))
+				hx_track_unanchor(algo, trk);
 		}
 
 		track_matched[m->track_idx] = true;
@@ -2491,6 +2534,7 @@ void hx_track_contacts(struct hx_algo *algo,
 		hx_filter_reset(trk);
 		if (j < algo->contact_count)
 			trk->signal_sum = algo->contacts[j].signal_sum;
+		trk->sig_peak = trk->signal_sum;
 
 		/* Record what this contact looked like when it was born. */
 		algo->stats.tracks_new++;
