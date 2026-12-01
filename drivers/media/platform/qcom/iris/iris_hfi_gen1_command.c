@@ -130,7 +130,20 @@ static int iris_hfi_gen1_session_open(struct iris_inst *inst)
 	if (ret)
 		return ret;
 
-	return iris_wait_for_session_response(inst, false);
+	ret = iris_wait_for_session_response(inst, false);
+	if (ret)
+		return ret;
+
+	/*
+	 * A session the firmware cannot create, for example because its
+	 * session table is full, is answered with an error in SESSION_INIT_DONE,
+	 * and the response handler has moved the instance to the error state.
+	 * Fail the open instead of letting the client go on until STREAMON.
+	 */
+	if (inst->state == IRIS_INST_ERROR)
+		return -EBUSY;
+
+	return 0;
 }
 
 static void iris_hfi_gen1_packet_session_cmd(struct iris_inst *inst,
