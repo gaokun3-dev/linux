@@ -214,9 +214,11 @@ static const struct cci_reg_sequence s5k3l6_init_regs_b[] = {
 };
 
 /*
- * In every mode, the 16-bit write to 0x3402 sets 0x3403 to 0x46, whose bit 2
- * has the sensor correct its phase detection pixels (32 per 64x64 block, on
- * blue sites), as the Windows settings do.
+ * The 16-bit write to 0x3402 sets 0x3403, whose bit 2 has the sensor correct
+ * its phase detection pixels (32 per 64x64 block, on blue sites). The Windows
+ * settings set it in every mode. The 4160x3120 mode clears it, for phase
+ * detection from the frame, and the ISP corrects these pixels in the image;
+ * the other modes keep it.
  */
 static const struct cci_reg_sequence s5k3l6_4160x3120_regs[] = {
 	{ CCI_REG16(0x0344), 0x0020 },
@@ -262,7 +264,7 @@ static const struct cci_reg_sequence s5k3l6_4160x3120_regs[] = {
 	{ CCI_REG16(0x314a), 0x5f00 },
 	{ CCI_REG16(0x3300), 0x0000 },
 	{ CCI_REG16(0x3400), 0x0000 },
-	{ CCI_REG16(0x3402), 0x4e46 },
+	{ CCI_REG16(0x3402), 0x4e42 },	/* 0x3403 bit 2 clear, see above */
 	{ CCI_REG16(0x32b2), 0x0006 },
 	{ CCI_REG16(0x32b4), 0x0006 },
 	{ CCI_REG16(0x32b6), 0x0006 },
