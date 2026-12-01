@@ -179,11 +179,17 @@ int iris_core_init(struct iris_core *core)
  */
 void iris_core_recover(struct iris_core *core)
 {
+	int ret;
+
 	mutex_lock(&core->init_lock);
 
 	if (core->state == IRIS_CORE_ERROR) {
 		__iris_core_deinit(core);
-		__iris_core_init(core);
+		ret = __iris_core_init(core);
+		if (ret)
+			dev_err(core->dev, "firmware reload failed: %d\n", ret);
+		else
+			dev_info(core->dev, "firmware reloaded\n");
 	}
 
 	mutex_unlock(&core->init_lock);

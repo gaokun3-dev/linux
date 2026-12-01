@@ -71,11 +71,32 @@ static void iris_vpu_setup_ucregion_memory_map(struct iris_core *core)
 		vpu_ops->program_bootup_registers(core);
 }
 
+static void iris_vpu_dump_boot_registers(struct iris_core *core, u32 early_status, u32 polls)
+{
+	dev_err(core->dev,
+		"ctrl_status %#x before ctrl_init, after %u polls: ctrl_init %#x ctrl_status %#x uc_region %#x size %#x qtbl %#x info %#x sfr %#x (queues %pad sfr %pad)\n",
+		early_status, polls, readl(core->reg_base + CTRL_INIT),
+		readl(core->reg_base + CTRL_STATUS),
+		readl(core->reg_base + UC_REGION_ADDR),
+		readl(core->reg_base + UC_REGION_SIZE),
+		readl(core->reg_base + QTBL_ADDR),
+		readl(core->reg_base + QTBL_INFO),
+		readl(core->reg_base + SFR_ADDR),
+		&core->iface_q_table_daddr, &core->sfr_daddr);
+}
+
 int iris_vpu_boot_firmware(struct iris_core *core)
 {
 	u32 ctrl_init = BIT(0), ctrl_status = 0, count = 0, max_tries = 1000;
+	u32 early_status;
 
 	iris_vpu_setup_ucregion_memory_map(core);
+
+	/*
+	 * The firmware sets CTRL_STATUS only once it sees CTRL_INIT: a value
+	 * here is stale, or comes from a firmware that did not wait for it.
+	 */
+	early_status = readl(core->reg_base + CTRL_STATUS);
 
 	writel(ctrl_init, core->reg_base + CTRL_INIT);
 	writel(0x1, core->reg_base + CPU_CS_SCIACMDARG3);
@@ -84,6 +105,7 @@ int iris_vpu_boot_firmware(struct iris_core *core)
 		ctrl_status = readl(core->reg_base + CTRL_STATUS);
 		if ((ctrl_status & CTRL_ERROR_STATUS__M) == 0x4) {
 			dev_err(core->dev, "invalid setting for uc_region\n");
+			iris_vpu_dump_boot_registers(core, early_status, count + 1);
 			return -EINVAL;
 		}
 
@@ -93,6 +115,7 @@ int iris_vpu_boot_firmware(struct iris_core *core)
 
 	if (count >= max_tries) {
 		dev_err(core->dev, "error booting up iris firmware\n");
+		iris_vpu_dump_boot_registers(core, early_status, count);
 		return -ETIME;
 	}
 

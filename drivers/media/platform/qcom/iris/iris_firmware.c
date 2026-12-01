@@ -247,7 +247,7 @@ int iris_fw_load(struct iris_core *core)
 						     cp_config->cp_nonpixel_size);
 		if (ret) {
 			dev_err(core->dev, "qcom_scm_mem_protect_video_var failed: %d\n", ret);
-			qcom_pas_shutdown(IRIS_PAS_ID);
+			iris_fw_unload(core);
 			return ret;
 		}
 	}
@@ -257,7 +257,13 @@ int iris_fw_load(struct iris_core *core)
 
 int iris_fw_unload(struct iris_core *core)
 {
-	return qcom_pas_shutdown(IRIS_PAS_ID);
+	int ret;
+
+	ret = qcom_pas_shutdown(IRIS_PAS_ID);
+	if (ret)
+		dev_err(core->dev, "firmware shutdown failed: %d\n", ret);
+
+	return ret;
 }
 
 int iris_set_hw_state(struct iris_core *core, bool resume)
