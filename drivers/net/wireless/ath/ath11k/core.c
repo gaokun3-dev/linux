@@ -1260,13 +1260,14 @@ int ath11k_core_suspend(struct ath11k_base *ab)
 	/*
 	 * Crash recovery frees and rebuilds the rings that the suspend below
 	 * reaps, so wait for one in flight. If one failed, the rings are gone
-	 * and there is nothing to stop. Don't complete restart_completed then
-	 * either: ath11k_core_resume() would restart the reap timer on them.
+	 * and there is nothing to stop.
 	 */
 	mutex_lock(&ab->core_lock);
 
 	if (!ath11k_dp_rx_mon_status_allocated(ab)) {
 		ath11k_warn(ab, "rings freed by crash recovery, skipping datapath suspend\n");
+		/* See ath11k_core_suspend_default() */
+		complete(&ab->restart_completed);
 		ret = 0;
 	} else if (ab->actual_pm_policy == ATH11K_PM_WOW) {
 		ret = ath11k_core_suspend_wow(ab);
@@ -1323,6 +1324,7 @@ static int ath11k_core_resume_default(struct ath11k_base *ab)
 {
 	struct ath11k *ar;
 	long time_left;
+	bool allocated;
 	int ret;
 
 	time_left = wait_for_completion_timeout(&ab->restart_completed,
@@ -1331,6 +1333,16 @@ static int ath11k_core_resume_default(struct ath11k_base *ab)
 		ath11k_warn(ab, "timeout while waiting for restart complete");
 		return -ETIMEDOUT;
 	}
+
+	/*
+	 * A suspend that failed before the power down reloads nothing, so rings
+	 * freed by crash recovery are still gone. Don't reap them.
+	 */
+	mutex_lock(&ab->core_lock);
+	allocated = ath11k_dp_rx_mon_status_allocated(ab);
+	mutex_unlock(&ab->core_lock);
+	if (!allocated)
+		return 0;
 
 	/* So far only single_pdev_only devices can reach here,
 	 * so it is valid to handle the first, and the only, pdev.
@@ -2098,7 +2110,9 @@ err_spectral_unregister:
 err_thermal_unregister:
 	ath11k_thermal_unregister(ab);
 err_mac_unregister:
-	ath11k_mac_unregister(ab);
+	/* A restart didn't register it, and it stays in use. */
+	if (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags))
+		ath11k_mac_unregister(ab);
 err_dp_pdev_free:
 	ath11k_dp_pdev_free(ab);
 err_pdev_debug:
@@ -2561,6 +2575,15 @@ static void ath11k_core_end_reset_without_restart(struct ath11k_base *ab)
 	complete(&ab->reset_complete);
 }
 
+/* A reset is queued, waiting out a back-off, deferred by a suspend or running. */
+static bool ath11k_core_reset_follows(struct ath11k_base *ab)
+{
+	return work_pending(&ab->reset_work) ||
+	       delayed_work_pending(&ab->reset_retry_work) ||
+	       test_bit(ATH11K_FLAG_CRASH_PENDING, &ab->dev_flags) ||
+	       atomic_read(&ab->reset_count) > 1;
+}
+
 static void ath11k_core_restart(struct work_struct *work)
 {
 	struct ath11k_base *ab = container_of(work, struct ath11k_base, restart_work);
@@ -2572,6 +2595,21 @@ static void ath11k_core_restart(struct work_struct *work)
 	ret = ath11k_core_reconfigure_on_crash(ab);
 	if (ret) {
 		ath11k_err(ab, "failed to reconfigure driver on crash recovery\n");
+		/*
+		 * A crash reported since the firmware came up brings its own
+		 * reset. Otherwise none follows, so start one, unless the device
+		 * is going away. CRASH_FLUSH can't tell: it may still be the flag
+		 * of the crash that this restart recovers. A report racing with
+		 * this can at worst queue a second reset, which takes over.
+		 * Either way op_start and a resume have nothing left to wait for.
+		 */
+		spin_lock_bh(&ab->base_lock);
+		if (!ath11k_core_reset_follows(ab) &&
+		    !test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags))
+			ath11k_core_schedule_reset(ab);
+		spin_unlock_bh(&ab->base_lock);
+		complete_all(&ab->reconfigure_complete);
+		complete(&ab->restart_completed);
 		return;
 	}
 
