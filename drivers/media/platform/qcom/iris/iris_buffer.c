@@ -577,6 +577,11 @@ static u32 iris_enc_bitstream_buffer_size(struct iris_inst *inst)
 	    bitstream_size < yuv_size)
 		bitstream_size = (bitstream_size << 1);
 
+	/* HEVC Main 10: a quarter more, as downstream msm_vidc allows for 10-bit */
+	if (f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_HEVC &&
+	    iris_fmt_is_10bit(inst->fmt_src->fmt.pix_mp.pixelformat))
+		bitstream_size += bitstream_size >> 2;
+
 	return ALIGN(bitstream_size, 4096);
 }
 
@@ -609,6 +614,8 @@ int iris_get_buffer_size(struct iris_inst *inst,
 		case BUF_INPUT:
 			if (inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C)
 				return iris_yuv_buffer_size_qc08c(inst);
+			else if (inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010)
+				return iris_yuv_buffer_size_p010(inst);
 			else
 				return iris_yuv_buffer_size_nv12(inst);
 		case BUF_OUTPUT:

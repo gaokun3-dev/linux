@@ -1131,6 +1131,12 @@ static u32 iris_vpu_ar50lt_dec_scratch1_size(struct iris_inst *inst)
 		iris_vpu_ar50lt_dec_line_size(inst);
 }
 
+/* The input format sets the bit depth (HEVC Main 10 iff 10-bit, see iris_venc.c). */
+static inline bool iris_vpu_enc_is_10bit(struct iris_inst *inst)
+{
+	return iris_fmt_is_10bit(inst->fmt_src->fmt.pix_mp.pixelformat);
+}
+
 static inline u32 iris_vpu_enc_get_bitstream_width(struct iris_inst *inst)
 {
 	if (is_rotation_90_or_270(inst))
@@ -1965,7 +1971,8 @@ static u32 iris_vpu_enc_scratch1_size(struct iris_inst *inst)
 	}
 
 	return hfi_buffer_scratch1_enc(frame_width, frame_height, lcu_size,
-				       num_ref, false, num_vpp_pipes, is_h265);
+				       num_ref, iris_vpu_enc_is_10bit(inst),
+				       num_vpp_pipes, is_h265);
 }
 
 static inline u32 ubwc_metadata_plane_stride(u32 width,
@@ -2049,7 +2056,8 @@ static u32 iris_vpu_enc_scratch2_size(struct iris_inst *inst)
 	u32 frame_width = iris_vpu_enc_get_bitstream_width(inst);
 	u32 num_ref = hfi_buffer_get_recon_count(inst);
 
-	return hfi_buffer_scratch2_enc(frame_width, frame_height, num_ref, false);
+	return hfi_buffer_scratch2_enc(frame_width, frame_height, num_ref,
+				       iris_vpu_enc_is_10bit(inst));
 }
 
 static u32 iris_vpu_enc_vpss_size(struct iris_inst *inst)
