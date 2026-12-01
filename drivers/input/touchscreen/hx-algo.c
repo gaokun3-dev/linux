@@ -996,9 +996,16 @@ void hx_expand_and_resolve(struct hx_algo *algo,
 	memset(algo->zone_map, 0, sizeof(algo->zone_map));
 	algo->contact_count = 0;
 
-	n = min_t(int, algo->peak_count, HIMAX_MAX_TOUCH);
+	/*
+	 * peaks[] is sorted ascending, so with more peaks than slots the
+	 * strongest are the last ones.  Taking the first HIMAX_MAX_TOUCH
+	 * dropped exactly those; skip the weakest instead and keep the
+	 * ascending expansion order among the rest.
+	 */
+	n = algo->peak_count;
+	i = n > HIMAX_MAX_TOUCH ? n - HIMAX_MAX_TOUCH : 0;
 
-	for (i = 0; i < n; i++) {
+	for (; i < n; i++) {
 		struct hx_contact *ct = &algo->contacts[algo->contact_count];
 		bool clean;
 
