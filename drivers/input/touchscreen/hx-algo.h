@@ -102,6 +102,14 @@ struct hx_track {
 	bool anchored;
 	s32  anchor_x;
 	s32  anchor_y;
+	/*
+	 * Position filter (track_filter_mincutoff): the filtered position in
+	 * 1/256 units and the low-passed velocity in units per second.
+	 */
+	s32  fx;
+	s32  fy;
+	s32  fvx;
+	s32  fvy;
 };
 
 /*
@@ -284,6 +292,9 @@ struct hx_algo {
 	s32  track_jump_dist2;     /* position jump → force lift+repress   */
 	s32  track_tap_radius;     /* hold the down position until the     */
 				   /* track moves this far (0 = off)       */
+	s32  track_filter_mincutoff; /* One Euro cutoff at rest, mHz (0 = off) */
+	s32  track_filter_beta;    /* cutoff added per unit/s of speed, mHz */
+	s32  track_filter_dcutoff; /* cutoff of the speed estimate, mHz    */
 
 	/* ---- Diagnostics ---- */
 	struct hx_stats  stats;
@@ -324,15 +335,16 @@ void hx_expand_and_resolve(struct hx_algo *algo,
 /* Phase 3A: greedy tracker update (with velocity prediction) */
 /*
  * The position to report for a track: its down position while the anchor
- * lock holds, its measured position otherwise.
+ * lock holds, otherwise its filtered position when the filter is on, its
+ * measured position when not.
  *
  * A finger that taps without moving still drifts as it lifts: the contact
  * shrinks and weakens over the last one or two frames and its centroid
  * moves 5-10 units on its own.  Unity starts a drag at 10 px, so a tap on a
  * scrolling list arrives as a scroll.  Holding the down position until the
  * touch has really moved keeps such taps still; a flick moves tens of units
- * in its first frame and is released at once, and a released track reports
- * every position as measured, so slides are not delayed or stepped.
+ * in its first frame and is released at once, while a slow slide is held
+ * until it is the radius away from where it landed.
  */
 static inline void hx_track_report_pos(const struct hx_algo *algo,
 				       const struct hx_track *trk,
@@ -341,6 +353,9 @@ static inline void hx_track_report_pos(const struct hx_algo *algo,
 	if (algo->track_tap_radius > 0 && trk->anchored) {
 		*x = trk->anchor_x;
 		*y = trk->anchor_y;
+	} else if (algo->track_filter_mincutoff > 0) {
+		*x = (trk->fx + 128) >> 8;
+		*y = (trk->fy + 128) >> 8;
 	} else {
 		*x = trk->x;
 		*y = trk->y;
