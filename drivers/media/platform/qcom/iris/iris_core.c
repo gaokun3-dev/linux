@@ -108,6 +108,8 @@ static int __iris_core_init(struct iris_core *core)
 	if (ret)
 		goto error_queue_deinit;
 
+	iris_vpu_clear_boot_handshake(core);
+
 	ret = iris_fw_load(core);
 	if (ret)
 		goto error_power_off;
