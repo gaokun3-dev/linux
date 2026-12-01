@@ -2340,6 +2340,8 @@ int ieee80211_reconfig(struct ieee80211_local *local)
 				ieee80211_sta_tear_down_BA_sessions(
 						sta, AGG_STOP_LOCAL_REQUEST);
 			clear_sta_flag(sta, WLAN_STA_BLOCK_BA);
+			if (local->resuming)
+				ieee80211_sta_resync_rx_ba(sta);
 		}
 	}
 
