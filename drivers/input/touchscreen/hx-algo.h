@@ -100,18 +100,21 @@ struct hx_track {
 	u8   debounce;
 	u8   palm;
 	/*
-	 * Anchor lock (track_tap_radius): until the track has moved more than
-	 * track_tap_radius from where it was first reported (debounce reaching
-	 * 0), that down position is reported instead of x/y.  Matching and
-	 * prediction still use x/y.  The distance is taken from ref_x/ref_y:
-	 * the down position, or for a track reported in the frame it was born
-	 * the position one frame later, once the contact has settled.
+	 * Anchor lock (track_tap_radius): until the track has moved away from
+	 * where it was first reported (debounce reaching 0; see
+	 * hx_track_left_anchor()), that down position is reported instead of
+	 * x/y.  Matching and prediction still use x/y.  The distance is taken
+	 * from ref_x/ref_y: the down position, or for a track reported in the
+	 * frame it was born the position one frame later, once the contact has
+	 * settled.
 	 */
 	bool anchored;
 	s32  anchor_x;
 	s32  anchor_y;
 	s32  ref_x;
 	s32  ref_y;
+	/* Strongest signal_sum so far, which a lifting finger falls away from. */
+	s32  sig_peak;
 	/*
 	 * Position filter (track_filter_mincutoff): the filtered position in
 	 * 1/256 units and the low-passed velocity in units per second.
@@ -379,6 +382,13 @@ struct hx_algo {
 	s32  track_jump_dist2;     /* position jump → force lift+repress   */
 	s32  track_tap_radius;     /* hold the down position until the     */
 				   /* track moves this far (0 = off)       */
+	s32  track_tap_speed;      /* or takes one step this long (0 = off) */
+	s32  track_tap_hard;       /* radius while the signal is falling   */
+				   /* (at least track_tap_radius)          */
+	s32  track_tap_fall;       /* falling: under this % of the touch's */
+				   /* peak signal (0 = ignore the signal)  */
+	bool track_tap_snap;       /* on release, report the contact       */
+				   /* itself, not the filter behind it     */
 	s32  track_filter_mincutoff; /* One Euro cutoff at rest, mHz (0 = off) */
 	s32  track_filter_beta;    /* cutoff added per unit/s of speed, mHz */
 	s32  track_filter_dcutoff; /* cutoff of the speed estimate, mHz    */
