@@ -828,6 +828,13 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 	case HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME: {
 		break;
 	}
+	case HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO: {
+		struct hfi_video_signal_metadata *in = pdata, *info = prop_data;
+
+		*info = *in;
+		packet->shdr.hdr.size += sizeof(*info);
+		break;
+	}
 	default:
 		return -EINVAL;
 	}
@@ -1204,6 +1211,118 @@ static int iris_hfi_gen1_set_stride(struct iris_inst *inst, u32 plane)
 	return hfi_gen1_set_property(inst, ptype, &plane_actual_info, sizeof(plane_actual_info));
 }
 
+static u32 iris_hfi_gen1_color_primaries(u32 colorspace)
+{
+	switch (colorspace) {
+	case V4L2_COLORSPACE_REC709:
+	case V4L2_COLORSPACE_SRGB:
+	case V4L2_COLORSPACE_JPEG:
+		return HFI_PRIMARIES_BT709;
+	case V4L2_COLORSPACE_SMPTE170M:
+		return HFI_PRIMARIES_BT601_525;
+	case V4L2_COLORSPACE_470_SYSTEM_M:
+		return HFI_PRIMARIES_BT470_SYSTEM_M;
+	case V4L2_COLORSPACE_470_SYSTEM_BG:
+		return HFI_PRIMARIES_BT470_SYSTEM_BG;
+	case V4L2_COLORSPACE_SMPTE240M:
+		return HFI_PRIMARIES_SMPTE_ST240M;
+	case V4L2_COLORSPACE_BT2020:
+		return HFI_PRIMARIES_BT2020;
+	case V4L2_COLORSPACE_DCI_P3:
+		return HFI_PRIMARIES_SMPTE_RP431_2;
+	default:
+		/* DEFAULT, and OPRGB and RAW, which have no code point */
+		return HFI_PRIMARIES_UNSPECIFIED;
+	}
+}
+
+static u32 iris_hfi_gen1_transfer_char(u32 xfer_func)
+{
+	switch (xfer_func) {
+	case V4L2_XFER_FUNC_709:
+		return HFI_TRANSFER_BT709;
+	case V4L2_XFER_FUNC_SRGB:
+		return HFI_TRANSFER_SRGB_SYCC;
+	case V4L2_XFER_FUNC_SMPTE240M:
+		return HFI_TRANSFER_SMPTE_ST240M;
+	case V4L2_XFER_FUNC_NONE:
+		return HFI_TRANSFER_LINEAR;
+	case V4L2_XFER_FUNC_DCI_P3:
+		return HFI_TRANSFER_SMPTE_ST428_1;
+	case V4L2_XFER_FUNC_SMPTE2084:
+		return HFI_TRANSFER_SMPTE_ST2084_PQ;
+	default:
+		/* DEFAULT, and OPRGB, which has no code point */
+		return HFI_TRANSFER_UNSPECIFIED;
+	}
+}
+
+static u32 iris_hfi_gen1_matrix_coeffs(u32 ycbcr_enc, u32 colorspace)
+{
+	switch (ycbcr_enc) {
+	case V4L2_YCBCR_ENC_601:
+	case V4L2_YCBCR_ENC_XV601:
+		/* The same matrix; name the 625-line one for 625-line primaries. */
+		if (colorspace == V4L2_COLORSPACE_470_SYSTEM_BG)
+			return HFI_MATRIX_COEFF_BT470_SYS_BG_OR_BT601_625;
+		return HFI_MATRIX_COEFF_BT601_525_BT1358_525_OR_625;
+	case V4L2_YCBCR_ENC_709:
+	case V4L2_YCBCR_ENC_XV709:
+		return HFI_MATRIX_COEFF_BT709;
+	case V4L2_YCBCR_ENC_BT2020:
+		return HFI_MATRIX_COEFF_BT2020_NON_CONSTANT;
+	case V4L2_YCBCR_ENC_BT2020_CONST_LUM:
+		return HFI_MATRIX_COEFF_BT2020_CONSTANT;
+	case V4L2_YCBCR_ENC_SMPTE240M:
+		return HFI_MATRIX_COEFF_SMPTE_ST240;
+	default:
+		return HFI_MATRIX_COEFF_UNSPECIFIED;
+	}
+}
+
+/*
+ * Write the colorimetry the client set on the raw (OUTPUT) format into the
+ * VUI. A field left at *_DEFAULT takes the default of the colorspace, as V4L2
+ * defines it. A default colorspace comes with all four fields at *_DEFAULT
+ * (the V4L2 core and iris_venc_check_colorimetry() reset them together); then
+ * nothing is sent, and the stream carries no video signal type, as before.
+ * V4L2 has no HLG transfer function, so HLG cannot be signalled.
+ */
+static int iris_hfi_gen1_set_signal_info(struct iris_inst *inst, u32 plane)
+{
+	const u32 ptype = HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO;
+	struct v4l2_pix_format_mplane *pixmp = &inst->fmt_src->fmt.pix_mp;
+	u32 colorspace = pixmp->colorspace, xfer_func = pixmp->xfer_func;
+	u32 ycbcr_enc = pixmp->ycbcr_enc, quantization = pixmp->quantization;
+	struct hfi_video_signal_metadata info = {};
+
+	if (colorspace == V4L2_COLORSPACE_DEFAULT && xfer_func == V4L2_XFER_FUNC_DEFAULT &&
+	    ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT && quantization == V4L2_QUANTIZATION_DEFAULT)
+		return 0;
+
+	info.enable = 1;
+	info.video_format = HFI_VIDEO_FORMAT_UNSPECIFIED;
+	info.color_description = colorspace != V4L2_COLORSPACE_DEFAULT ||
+				 xfer_func != V4L2_XFER_FUNC_DEFAULT ||
+				 ycbcr_enc != V4L2_YCBCR_ENC_DEFAULT;
+
+	if (colorspace != V4L2_COLORSPACE_DEFAULT) {
+		if (xfer_func == V4L2_XFER_FUNC_DEFAULT)
+			xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(colorspace);
+		if (ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
+			ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(colorspace);
+	}
+	if (quantization == V4L2_QUANTIZATION_DEFAULT)
+		quantization = V4L2_MAP_QUANTIZATION_DEFAULT(false, colorspace, ycbcr_enc);
+
+	info.video_full_range = quantization == V4L2_QUANTIZATION_FULL_RANGE;
+	info.color_primaries = iris_hfi_gen1_color_primaries(colorspace);
+	info.transfer_characteristics = iris_hfi_gen1_transfer_char(xfer_func);
+	info.matrix_coeffs = iris_hfi_gen1_matrix_coeffs(ycbcr_enc, colorspace);
+
+	return hfi_gen1_set_property(inst, ptype, &info, sizeof(info));
+}
+
 static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 plane)
 {
 	struct iris_hfi_prop_type_handle const *handler = NULL;
@@ -1260,6 +1379,8 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 			iris_hfi_gen1_set_num_bufs},
 		{HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL,
 			iris_hfi_gen1_set_bufsize},
+		{HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO,
+			iris_hfi_gen1_set_signal_info},
 	};
 
 	if (inst->domain == DECODER) {
