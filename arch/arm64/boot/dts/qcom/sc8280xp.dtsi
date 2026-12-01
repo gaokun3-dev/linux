@@ -4307,17 +4307,13 @@
 							<&rpmhpd_opp_nom>;
 				};
 
-				opp-533000000 {
-					opp-hz = /bits/ 64 <533000000>;
-					required-opps = <&rpmhpd_opp_nom>,
-							<&rpmhpd_opp_turbo>;
-				};
-
-				opp-560000000 {
-					opp-hz = /bits/ 64 <560000000>;
-					required-opps = <&rpmhpd_opp_nom>,
-							<&rpmhpd_opp_turbo_l1>;
-				};
+				/*
+				 * No 533 and 560 MHz: at 560 MHz the encoder's VSP
+				 * occasionally stalls in mid-frame and the firmware
+				 * resets the hardware, which was not seen at 444 or
+				 * 240 MHz. The Windows driver does not go above
+				 * 444 MHz either.
+				 */
 			};
 		};
 
