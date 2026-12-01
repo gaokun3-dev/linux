@@ -804,8 +804,8 @@ static void himax_remove(struct mipi_dsi_device *dsi)
 
 /* Model name: BOE PPC357DB1-4 */
 static const struct panel_desc boe_ppc357db1_4_desc = {
-	.width_mm = 266,
-	.height_mm = 166,
+	.width_mm = 166,
+	.height_mm = 266,
 	.lanes = 4,
 	.bpc = 8,
 	.format = MIPI_DSI_FMT_RGB888,
@@ -824,8 +824,8 @@ static const struct panel_desc boe_ppc357db1_4_desc = {
 
 /* Model name: CSOT PPC357DB1-4 */
 static const struct panel_desc csot_ppc357db1_4_desc = {
-	.width_mm = 266,
-	.height_mm = 166,
+	.width_mm = 166,
+	.height_mm = 266,
 	.lanes = 4,
 	.bpc = 8,
 	.format = MIPI_DSI_FMT_RGB888,
