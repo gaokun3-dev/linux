@@ -386,6 +386,15 @@ unsigned int iris_seek_mode = 1;
 module_param_named(seek_mode, iris_seek_mode, uint, 0644);
 MODULE_PARM_DESC(seek_mode, "gaokun3: decoder seek (OUTPUT streamoff after CAPTURE streamoff): 1 flush and continue like venus (default), 0 upstream STOP + restart");
 
+/*
+ * Y = upstream behavior (flush the output port when the EOS buffer returns).
+ * Returning the DPBs on EOS leaves none queued if decoding resumes via
+ * V4L2_DEC_CMD_START without a CAPTURE streamoff/streamon cycle.
+ */
+bool iris_eos_flush;
+module_param_named(eos_flush, iris_eos_flush, bool, 0644);
+MODULE_PARM_DESC(eos_flush, "gaokun3: flush the output port when the EOS buffer comes back (upstream); N keeps the DPBs with the firmware like venus so decoding can resume after a drain");
+
 int iris_vdec_streamon_input(struct iris_inst *inst)
 {
 	int ret;
@@ -568,6 +577,15 @@ int iris_vdec_start_cmd(struct iris_inst *inst)
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		return -EBUSY;
 	}
+
+	/*
+	 * Decoding can resume via V4L2_DEC_CMD_START without a streamoff (for
+	 * example when v4l2_codec2 seeks after a drain), so reset
+	 * last_buffer_dequeued and the m2m stopped state here to allow the
+	 * subsequent drain to mark its EOS buffer LAST again.
+	 */
+	inst->last_buffer_dequeued = false;
+	v4l2_m2m_clear_state(inst->m2m_ctx);
 
 	return iris_inst_change_sub_state(inst, clear_sub_state, 0);
 }
