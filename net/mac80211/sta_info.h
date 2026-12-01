@@ -276,6 +276,8 @@ struct tid_ampdu_rx {
  * @agg_session_valid: bitmap indicating which TID has a rx BA session open on
  * @unexpected_agg: bitmap indicating which TID already sent a delBA due to
  *	unexpected aggregation related frames outside a session
+ * @rx_ba_resync: bitmap indicating which TID lost its rx BA session to a
+ *	suspend with WoWLAN and has no new one yet
  * @work: work struct for starting/stopping aggregation
  * @tid_tx: aggregation info for Tx per TID
  * @tid_start_tx: sessions where start was requested, not just protected
@@ -293,6 +295,7 @@ struct sta_ampdu_mlme {
 	unsigned long tid_rx_manage_offl[BITS_TO_LONGS(2 * IEEE80211_NUM_TIDS)];
 	unsigned long agg_session_valid[BITS_TO_LONGS(IEEE80211_NUM_TIDS)];
 	unsigned long unexpected_agg[BITS_TO_LONGS(IEEE80211_NUM_TIDS)];
+	unsigned long rx_ba_resync[BITS_TO_LONGS(IEEE80211_NUM_TIDS)];
 	/* tx */
 	struct wiphy_work work;
 	struct tid_ampdu_tx __rcu *tid_tx[IEEE80211_NUM_TIDS];

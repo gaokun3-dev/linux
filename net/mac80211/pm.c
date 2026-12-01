@@ -44,6 +44,11 @@ int __ieee80211_suspend(struct ieee80211_hw *hw, struct cfg80211_wowlan *wowlan,
 		lockdep_assert_wiphy(local->hw.wiphy);
 		list_for_each_entry(sta, &local->sta_list, list) {
 			set_sta_flag(sta, WLAN_STA_BLOCK_BA);
+			if (wowlan)
+				bitmap_or(sta->ampdu_mlme.rx_ba_resync,
+					  sta->ampdu_mlme.rx_ba_resync,
+					  sta->ampdu_mlme.agg_session_valid,
+					  IEEE80211_NUM_TIDS);
 			ieee80211_sta_tear_down_BA_sessions(
 					sta, AGG_STOP_LOCAL_REQUEST);
 		}
@@ -125,6 +130,7 @@ int __ieee80211_suspend(struct ieee80211_hw *hw, struct cfg80211_wowlan *wowlan,
 				list_for_each_entry(sta,
 						    &local->sta_list, list) {
 					clear_sta_flag(sta, WLAN_STA_BLOCK_BA);
+					ieee80211_sta_resync_rx_ba(sta);
 				}
 			}
 			ieee80211_wake_queues_by_reason(hw,
