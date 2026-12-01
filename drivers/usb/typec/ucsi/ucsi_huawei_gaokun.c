@@ -118,6 +118,7 @@ struct gaokun_ucsi {
 	bool registered;
 	bool usb_events; /* the EC has sent a USB event */
 	bool cmd_lost; /* the EC gave up resend_cmd */
+	u8 init_failed_seen; /* USB events seen in a row after a failed init */
 };
 
 /* -------------------------------------------------------------------------- */
@@ -437,12 +438,49 @@ static void gaokun_ucsi_handle_usb_mode(struct gaokun_ucsi_port *port)
 	gaokun_ec_ucsi_pan_ack(uec->ec, port->idx);
 }
 
+/*
+ * Whether UCSI has given up initializing. ucsi_register() only queues
+ * ucsi->work; ucsi_init() runs from it and sets ucsi->connector on success.
+ * On failure it leaves ucsi->connector NULL and does not try again, except
+ * for -EPROBE_DEFER, which queues the work once more. work_busy() is only a
+ * snapshot, so the caller acts on this only when it holds for two USB
+ * events in a row.
+ */
+static bool gaokun_ucsi_init_failed(struct gaokun_ucsi *uec)
+{
+	/* Pairs with smp_store_release() in gaokun_ucsi_register_worker() */
+	return smp_load_acquire(&uec->registered) &&
+	       !work_busy(&uec->ucsi->work.work) &&
+	       !READ_ONCE(uec->ucsi->connector);
+}
+
 /* Returns whether a port had an update */
 static bool gaokun_ucsi_usb_notify_ind(struct gaokun_ucsi *uec)
 {
 	int idx;
 
-	if (!uec->ucsi->connector) { /* slow to register */
+	if (!READ_ONCE(uec->ucsi->connector)) {
+		/*
+		 * On some boots the EC repeats a USB event about every 200 ms
+		 * until it is acknowledged. While UCSI is still initializing,
+		 * leave it unacknowledged: the repeat that arrives once the
+		 * connectors exist is handled in full. Once initialization has
+		 * failed, nothing will handle it, and the repeats would go on
+		 * until reboot, waking the system from suspend each time.
+		 * Acknowledge it then, without handling the port.
+		 */
+		if (!gaokun_ucsi_init_failed(uec))
+			uec->init_failed_seen = 0;
+		else if (uec->init_failed_seen < 2)
+			uec->init_failed_seen++;
+
+		if (uec->init_failed_seen >= 2) {
+			dev_warn_once(uec->dev,
+				      "UCSI failed to initialize, acknowledging USB events without handling them\n");
+			gaokun_ec_ucsi_pan_ack(uec->ec, gaokun_ucsi_refresh(uec));
+			return false;
+		}
+
 		dev_err_ratelimited(uec->dev, "ucsi connector is not initialized yet\n");
 		return false;
 	}
@@ -622,7 +660,8 @@ static void gaokun_ucsi_register_worker(struct work_struct *work)
 		return;
 	}
 
-	uec->registered = true;
+	/* Pairs with smp_load_acquire() in gaokun_ucsi_init_failed() */
+	smp_store_release(&uec->registered, true);
 }
 
 static int gaokun_ucsi_probe(struct auxiliary_device *adev,
