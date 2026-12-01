@@ -78,6 +78,7 @@ void hx_algo_init_defaults(struct hx_algo *algo)
 	algo->track_active_guard   = true;
 	algo->track_start_debounce = 2;
 	algo->track_jump_dist2     = 0;  /* disabled by default */
+	algo->track_tap_radius     = 0;  /* anchor lock off by default */
 }
 
 /* ======================================================================== */
@@ -1542,8 +1543,22 @@ void hx_track_contacts(struct hx_algo *algo,
 			trk->signal_sum = algo->contacts[m->det_idx].signal_sum;
 		if (trk->age < U8_MAX)
 			trk->age++;
-		if (trk->debounce > 0)
+		if (trk->debounce > 0) {
 			trk->debounce--;
+			/* Reported from now on: this is the down position. */
+			if (trk->debounce == 0) {
+				trk->anchor_x = trk->x;
+				trk->anchor_y = trk->y;
+			}
+		} else if (trk->anchored) {
+			s32 ax = trk->x - trk->anchor_x;
+			s32 ay = trk->y - trk->anchor_y;
+			s32 r  = algo->track_tap_radius;
+
+			/* Released for good once it moves; also when the lock is off. */
+			if (r <= 0 || ax * ax + ay * ay > r * r)
+				trk->anchored = false;
+		}
 
 		track_matched[m->track_idx] = true;
 		det_used[m->det_idx]        = true;
@@ -1598,6 +1613,9 @@ void hx_track_contacts(struct hx_algo *algo,
 		trk->y        = det[j].y;
 		trk->vx       = 0;
 		trk->vy       = 0;
+		trk->anchored = algo->track_tap_radius > 0;
+		trk->anchor_x = det[j].x;
+		trk->anchor_y = det[j].y;
 		if (j < algo->contact_count)
 			trk->signal_sum = algo->contacts[j].signal_sum;
 
