@@ -23,8 +23,15 @@
 /*
  * Default tracking constants — exposed through hx_algo fields so they can
  * be overridden at runtime via sysfs without reloading the module.
+ *
+ * A contact within sqrt(HIMAX_TRACK_MATCH_DIST2) of a track's predicted
+ * position (1 unit = 0.104 mm) is taken as the same finger.  A finger stays
+ * within about 6 mm of the prediction from one frame to the next; a wider
+ * radius lets a finger landing near one that has just lifted (whose track
+ * lingers for HIMAX_TRACK_LOST_FRAMES) take over that track, and the tap is
+ * lost.
  */
-#define HIMAX_TRACK_MATCH_DIST2   (420 * 420)
+#define HIMAX_TRACK_MATCH_DIST2   (115 * 115)
 #define HIMAX_TRACK_LOST_FRAMES   3
 #define HIMAX_NEW_TOUCH_DEBOUNCE  2
 
