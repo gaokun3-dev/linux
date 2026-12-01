@@ -277,8 +277,29 @@ static void iris_sys_error_handler(struct work_struct *work)
 {
 	struct iris_core *core =
 			container_of(work, struct iris_core, sys_error_handler.work);
+	int ret;
+
+	/*
+	 * Keep the device runtime active across the reload, as iris_open()
+	 * does around iris_core_init(). Otherwise the put in
+	 * iris_core_deinit() can runtime suspend the core while it is in
+	 * DEINIT, which does nothing, and the reloaded core then runs while
+	 * runtime PM considers it suspended.
+	 */
+	ret = pm_runtime_resume_and_get(core->dev);
+	if (ret < 0) {
+		/* Runtime PM is disabled during system sleep: retry later. */
+		if (ret == -EACCES)
+			schedule_delayed_work(&core->sys_error_handler,
+					      msecs_to_jiffies(HW_RESPONSE_TIMEOUT_VALUE));
+		else
+			dev_err(core->dev, "cannot resume to reload the firmware: %d\n", ret);
+		return;
+	}
 
 	iris_core_recover(core);
+
+	pm_runtime_put_autosuspend(core->dev);
 }
 
 static int iris_probe(struct platform_device *pdev)
