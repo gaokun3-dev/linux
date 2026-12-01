@@ -2328,6 +2328,7 @@ void __ieee80211_start_rx_ba_session(struct sta_info *sta,
 				     u16 buf_size, bool tx, bool auto_seq,
 				     bool req_ndp,
 				     const u8 addba_ext_data);
+void ieee80211_sta_resync_rx_ba(struct sta_info *sta);
 void ieee80211_sta_tear_down_BA_sessions(struct sta_info *sta,
 					 enum ieee80211_agg_stop_reason reason);
 void ieee80211_process_delba(struct ieee80211_sub_if_data *sdata,
