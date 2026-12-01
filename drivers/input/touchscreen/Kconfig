@@ -1434,6 +1434,7 @@ config TOUCHSCREEN_HIMAX_HX83121A_SPI
 config TOUCHSCREEN_HIMAX_HX83121A_PEN
 	tristate "Himax HX83121A cascade slave (active pen)"
 	depends on SPI && POWER_SUPPLY
+	depends on TOUCHSCREEN_HIMAX_HX83121A_SPI
 	depends on DRM || !DRM
 	help
 	  Say Y here to enable the pen-sensing cascade slave of the Himax
