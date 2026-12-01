@@ -84,6 +84,7 @@ void hx_algo_init_defaults(struct hx_algo *algo)
 	algo->zone_split       = true;
 	algo->track_dist2_max   = HIMAX_TRACK_MATCH_DIST2;
 	algo->track_lost_frames = HIMAX_TRACK_LOST_FRAMES;
+	algo->track_fw_lost_frames = 1;   /* a lone wrong flag must not cut a touch */
 	algo->debounce_base     = HIMAX_NEW_TOUCH_DEBOUNCE;
 	algo->ghost_row_filter  = false;
 	algo->debounce_strong   = 3000;
@@ -2278,6 +2279,7 @@ void hx_track_contacts(struct hx_algo *algo,
 	struct hx_match_candidate cand[HIMAX_MAX_TOUCH * HIMAX_MAX_TOUCH];
 	int cand_cnt = 0;
 	int i, j, k;
+	u8 lost;
 
 	/*
 	 * A track reported as a palm last frame has served its purpose; one
@@ -2433,6 +2435,16 @@ void hx_track_contacts(struct hx_algo *algo,
 		det_used[m->det_idx]        = true;
 	}
 
+	/*
+	 * The wait bridges a contact that drops out under a finger.  A frame the
+	 * firmware calls empty has no finger left to wait for, so the last lift
+	 * of a touch goes out sooner.  The flag covers the whole panel: with
+	 * another finger down a lift still waits.
+	 */
+	lost = algo->track_lost_frames;
+	if (algo->base_mode && algo->baseline_fw_finger && !algo->fw_finger)
+		lost = min(lost, algo->track_fw_lost_frames);
+
 	/* Age or release unmatched tracks. */
 	for (i = 0; i < HIMAX_MAX_TOUCH; i++) {
 		struct hx_track *trk = &algo->tracks[i];
@@ -2452,7 +2464,7 @@ void hx_track_contacts(struct hx_algo *algo,
 		}
 
 		trk->missed++;
-		if (trk->missed > algo->track_lost_frames) {
+		if (trk->missed > lost) {
 			algo->stats.tracks_lost++;
 			hx_reset_track(trk);
 			freed |= 1u << i;
