@@ -3,7 +3,7 @@
  * Himax HX83121A touch algorithm — data structures and interface.
  *
  * All algorithm state lives in struct hx_algo, which is allocated once in
- * probe via devm_kzalloc and referenced from struct himax_ts_data.
+ * probe via kvzalloc and referenced from struct himax_ts_data.
  */
 #ifndef HX_ALGO_H
 #define HX_ALGO_H
@@ -24,6 +24,12 @@
 
 /* Maximum simultaneous reported contacts. */
 #define HIMAX_MAX_TOUCH 10
+
+/* Histogram bins for the adaptive baseline's median, centred on zero. */
+#define HX_BASE_HIST   2048
+
+/* Peaks one zone can hold when zone_split partitions it. */
+#define HX_SPLIT_PEAKS 16
 
 /*
  * Upper limits of the hand_* tunables; sysfs rejects larger values.
@@ -97,11 +103,15 @@ struct hx_track {
 	 * Anchor lock (track_tap_radius): until the track has moved more than
 	 * track_tap_radius from where it was first reported (debounce reaching
 	 * 0), that down position is reported instead of x/y.  Matching and
-	 * prediction still use x/y.
+	 * prediction still use x/y.  The distance is taken from ref_x/ref_y:
+	 * the down position, or for a track reported in the frame it was born
+	 * the position one frame later, once the contact has settled.
 	 */
 	bool anchored;
 	s32  anchor_x;
 	s32  anchor_y;
+	s32  ref_x;
+	s32  ref_y;
 	/*
 	 * Position filter (track_filter_mincutoff): the filtered position in
 	 * 1/256 units and the low-passed velocity in units per second.
@@ -165,6 +175,10 @@ struct hx_stats {
 	u32 rej_isolated;       /* dropped by the isolated-spike gate      */
 	u32 rej_minarea;        /* dropped by the minimum-area filter      */
 	u32 rej_edgeweak;       /* dropped as a weak edge peak             */
+	u32 rej_merged;         /* merged into a close, stronger peak      */
+	u32 rej_row_ghost;      /* new contact taken for a row ghost       */
+	u32 rej_weak_start;     /* new contact below track_min_signal      */
+	u32 fw_finger_frames;   /* frames the firmware reported a finger   */
 	u32 contacts;           /* contacts handed to the tracker          */
 	u32 rej_contact_area;   /* dropped by the per-contact palm test    */
 	u32 tracks_new;         /* slots created                           */
@@ -186,6 +200,28 @@ struct hx_stats {
  * integrated signal and whether they sat on the grid border.  Keeping the
  * last few makes that difference readable after the fact.
  */
+/**
+ * struct hx_zone_unit - a zone grown from one peak when zone_split is on.
+ * @w_col, @w_row, @w_total: weighted centroid sums over the cells at or
+ *              above @thold
+ * @sig_sum:    signal over those cells
+ * @area:       number of those cells
+ * @thold:      expansion threshold of the peak that grew the zone
+ * @n_peaks:    peaks inside the zone: the one that grew it, then any it
+ *              swallowed
+ * @peaks:      their indices into hx_algo::peaks
+ */
+struct hx_zone_unit {
+	s64 w_col;
+	s64 w_row;
+	s32 w_total;
+	s32 sig_sum;
+	u16 area;
+	s16 thold;
+	u8  n_peaks;
+	u8  peaks[HX_SPLIT_PEAKS];
+};
+
 struct hx_newlog {
 	u32  seq;
 	s32  x;
@@ -199,7 +235,7 @@ struct hx_newlog {
 /**
  * struct hx_algo - all algorithm state, allocated once in probe.
  *
- * Memory budget: ~40 KB.  Never allocate on the stack.
+ * Memory budget: ~95 KB, from kvzalloc.  Never allocate on the stack.
  */
 struct hx_algo {
 	/* ---- Frame buffers ---- */
@@ -217,6 +253,29 @@ struct hx_algo {
 	u8  zone_of[HX_PIXELS];              /* hx_macro_zone::id per pixel */
 	u8  zone_map[HX_PIXELS];             /* per-pixel zone-ID map       */
 	u16 bfs_queue[HX_PIXELS];            /* ring-buffer BFS queue       */
+
+	/* ---- Adaptive baseline (baseline_mode 1) ---- */
+	s32  base_q8[HX_PIXELS];       /* per-cell baseline, 1/256 ADC units */
+	u8   base_hold[HX_PIXELS];     /* frames a released cell stays held  */
+	u16  base_hist[HX_BASE_HIST];  /* scratch: histogram for the median  */
+	bool base_init;
+	u8   base_mode;                /* baseline_mode the state belongs to */
+	bool base_prev_finger;
+	bool base_had_freeze;          /* a cell passed the gate last frame  */
+	u8   base_recovery;            /* frames spent in recovery           */
+	bool fw_finger;                /* the firmware reports a finger; set
+					* by the bus code before each frame */
+
+	/* ---- Zone split (zone_split) ---- */
+	struct hx_zone_unit units[HX_MAX_PEAKS];
+	u16 zone_cells[HX_PIXELS];     /* cells claimed, in claiming order   */
+	u16 zone_cell_count;
+	u8  split_prev[HX_PIXELS];     /* zone_map before dilation           */
+	u8  split_mask[HX_PIXELS];     /* dilation candidate already listed  */
+	u16 split_cand[HX_PIXELS];     /* dilation candidates                */
+	u16 split_new[HX_PIXELS];      /* cells the dilation added           */
+	u8  split_owner[HX_PIXELS];    /* partition owner, 1-based           */
+	u32 split_heap[HX_PIXELS];     /* priority flood, packed keys        */
 
 	/* ---- Detection results ---- */
 	struct hx_macro_zone zones[HX_MAX_ZONES];
@@ -248,7 +307,13 @@ struct hx_algo {
 
 	/* ---- Tunable parameters (sysfs-writable, atomically updated) ---- */
 	/* Preprocessing */
+	u8   baseline_mode;        /* 0 fixed, 1 adaptive with a gate,
+				    * 2 the same with the CMF before it   */
+	bool baseline_fw_finger;   /* adaptive: trust the firmware's finger
+				    * flag (off: assume a finger always)  */
+	s16  baseline_gate;        /* adaptive: cells above this pass      */
 	bool cmf_enabled;          /* CMF on/off (default: true)           */
+	u8   cmf_mode;             /* bit 0 rows, bit 1 columns            */
 	s16  cmf_exclusion;        /* exclude pixels > this from CMF mean  */
 	s16  cmf_max_correction;   /* clamp per-row/col offset             */
 	bool iir_enabled;          /* IIR temporal filter on/off           */
@@ -259,6 +324,15 @@ struct hx_algo {
 	u8   iir_gate_ratio_q8;    /* dyn threshold = max * ratio/256      */
 	/* Detection */
 	s16  macro_threshold;      /* minimum pixel value to seed BFS      */
+	s16  peak_edge_threshold;  /* peak threshold on column 1, the next
+				    * to last column and the last row
+				    * (0 = peak_threshold)                */
+	s16  peak_drift_limit;     /* scale of the pressure-drift test
+				    * (0 = peak_threshold)                */
+	u8   peak_merge_radius;    /* drop the weaker of two peaks this
+				    * close with a shallow dip between
+				    * them (0 = off)                      */
+	u8   min_area;             /* minimum zone area for a peak         */
 	s16  peak_threshold;       /* minimum peak signal                  */
 	u16  iso_nbr_ratio_q8;     /* isolated-spike gate: keep a peak only
 	                            * when nbr_sum * 256 >= z * this        */
@@ -282,10 +356,23 @@ struct hx_algo {
 	s16  edge_boost_pct;       /* signal boost for border pixels (%)   */
 	s16  edge_push_q8;         /* max outward push in Q8.8 (128=0.5)  */
 	s16  edge_blend_q8;        /* blend range in Q8.8 (512=2 cells)   */
+	u8   edge_comp_mode;       /* 0 push, 1 stretch the outer cell     */
+	u8   edge_peak_mode;       /* 0 all edges vs the strongest edge
+				    * peak, 1 outer columns vs their
+				    * strongest cell                      */
+	bool zone_split;           /* split zones holding several peaks    */
 	/* Tracking */
 	s32  track_dist2_max;      /* max squared distance for match       */
 	u8   track_lost_frames;    /* missed frames before slot release    */
 	u8   debounce_base;        /* new-slot debounce count              */
+	s32  debounce_strong;      /* a new contact with at least this
+				    * signal is reported at once, unless
+				    * track_start_debounce holds the first
+				    * touch back (0 = off)                */
+	s32  track_min_signal;     /* a new contact needs this much signal
+				    * to start a track (0 = off)          */
+	bool ghost_row_filter;     /* drop a new contact on the row of one
+				    * with twice its signal (2-3 contacts) */
 	bool track_smoothing;      /* position smoothing on/off            */
 	bool track_active_guard;   /* kill stray tracks before 1st stable  */
 	u8   track_start_debounce; /* frames to confirm touch_active       */
