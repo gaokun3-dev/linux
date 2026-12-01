@@ -196,6 +196,16 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 	u32 flush_type = 0;
 	int ret = 0;
 
+	/*
+	 * The waits below drop inst->lock while the firmware hands back the
+	 * buffers it holds. Let the response handler know that a buffer it
+	 * cannot match was most likely taken back already. The flag is
+	 * cleared with inst->lock held and the caller updates the instance
+	 * state before it drops the lock, so the handler sees the new state
+	 * as soon as the flag is gone.
+	 */
+	inst->stop_in_progress = true;
+
 	if (inst->domain == DECODER) {
 		if (inst->state == IRIS_INST_STREAMING) {
 			if (V4L2_TYPE_IS_OUTPUT(plane))
@@ -295,6 +305,8 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 		iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
 					 VB2_BUF_STATE_ERROR);
 	}
+
+	inst->stop_in_progress = false;
 
 	return ret;
 }
