@@ -6647,11 +6647,21 @@ static void ath11k_mac_wait_reconfigure(struct ath11k_base *ab)
  * when that happens. So if the firmware is down, let the restart run to its
  * end. The radio is ON then, with nothing behind it until the next reset or a
  * suspend that powers the device down.
+ *
+ * The same goes for the resume after a suspend that failed once it had stopped
+ * the radio: nothing reloaded the firmware then. A start from user space, which
+ * is frozen for as long as the flag is set, still fails.
  */
 static bool ath11k_mac_crashed_in_restart(struct ath11k *ar)
 {
-	return ar->state == ATH11K_STATE_RESTARTED &&
-	       test_bit(ATH11K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags);
+	struct ath11k_base *ab = ar->ab;
+
+	if (!test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+		return false;
+
+	return ar->state == ATH11K_STATE_RESTARTED ||
+	       (ar->state == ATH11K_STATE_ON &&
+		test_bit(ATH11K_FLAG_SYSTEM_SUSPEND, &ab->dev_flags));
 }
 
 static int ath11k_mac_op_start(struct ieee80211_hw *hw)
