@@ -213,6 +213,20 @@ int iris_vdec_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 	return 0;
 }
 
+/*
+ * Keep the input buffer size the client asks for, between what the coded
+ * resolution needs and the worst case for the codec. 0 keeps the worst case.
+ */
+static u32 iris_vdec_input_sizeimage(struct iris_inst *inst, u32 requested)
+{
+	u32 max_size = iris_get_buffer_size(inst, BUF_INPUT);
+
+	if (!requested)
+		return max_size;
+
+	return clamp(requested, iris_dec_bitstream_min_size(inst), max_size);
+}
+
 int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 {
 	struct v4l2_format *fmt, *output_fmt;
@@ -249,7 +263,8 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, codec_align);
 		fmt->fmt.pix_mp.num_planes = 1;
 		fmt->fmt.pix_mp.plane_fmt[0].bytesperline = 0;
-		fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_INPUT);
+		fmt->fmt.pix_mp.plane_fmt[0].sizeimage =
+			iris_vdec_input_sizeimage(inst, f->fmt.pix_mp.plane_fmt[0].sizeimage);
 		inst->buffers[BUF_INPUT].min_count = iris_vpu_buf_count(inst, BUF_INPUT);
 		inst->buffers[BUF_INPUT].size = fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
 
