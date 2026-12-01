@@ -297,6 +297,7 @@ struct qcom_pcie_ops {
   * snooping
   * @firmware_managed: Set if the Root Complex is firmware managed
   * @l2_mem_vote: Keep a minimal active-only PCIe-MEM vote while the link is down
+  * @async_pm: Suspend and resume in parallel with the other controllers
   */
 struct qcom_pcie_cfg {
 	const struct qcom_pcie_ops *ops;
@@ -304,6 +305,7 @@ struct qcom_pcie_cfg {
 	bool firmware_managed;
 	bool no_l0s;
 	bool l2_mem_vote;
+	bool async_pm;
 };
 
 struct qcom_pcie_perst {
@@ -1733,6 +1735,7 @@ static const struct qcom_pcie_cfg cfg_sc8280xp = {
 	.ops = &ops_1_21_0,
 	.no_l0s = true,
 	.l2_mem_vote = true,
+	.async_pm = true,
 };
 
 static const struct qcom_pcie_cfg cfg_x1e80100 = {
@@ -2275,6 +2278,16 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 		dev_err(dev, "No platform ops\n");
 		return -ENODATA;
 	}
+
+	/*
+	 * Each controller retrains its link in its noirq resume, which can take
+	 * most of a second, so let them suspend and resume in parallel where
+	 * nothing makes one wait for another. Elsewhere the slot power control
+	 * can depend on a device, like an I2C controller, that only the order of
+	 * the PM list puts before the controller.
+	 */
+	if (pcie_cfg->async_pm)
+		device_enable_async_suspend(dev);
 
 	pm_runtime_enable(dev);
 	ret = pm_runtime_get_sync(dev);
