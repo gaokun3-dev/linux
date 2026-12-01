@@ -368,6 +368,22 @@ static void iris_hfi_gen1_sys_property_info(struct iris_core *core, void *packet
 	}
 }
 
+/*
+ * Whether the firmware may hand back buffers the driver no longer counts as
+ * queued: while a flush or a stop is outstanding, and once the capture port
+ * has stopped streaming. In all of these the driver takes the capture buffers
+ * back itself, so a returned buffer that matches nothing queued is a late
+ * return, not a protocol violation.
+ */
+static bool iris_hfi_gen1_returning_buffers(struct iris_inst *inst)
+{
+	if (inst->flush_responses_pending || inst->stop_in_progress)
+		return true;
+
+	return inst->state != IRIS_INST_STREAMING &&
+	       inst->state != IRIS_INST_OUTPUT_STREAMING;
+}
+
 static void iris_hfi_gen1_session_etb_done(struct iris_inst *inst, void *packet)
 {
 	struct hfi_msg_session_empty_buffer_done_pkt *pkt = packet;
@@ -428,6 +444,7 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	u32 output_tag;
 	struct iris_buffer *buf, *iter;
 	struct iris_buffers *buffers;
+	u32 stream_id = 0;
 	u32 hfi_flags;
 	u32 offset;
 	u64 timestamp_us = 0;
@@ -435,6 +452,7 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	u32 flags = 0;
 
 	if (inst->domain == DECODER) {
+		stream_id = uncom_pkt->stream_id;
 		timestamp_hi = uncom_pkt->time_stamp_hi;
 		timestamp_lo = uncom_pkt->time_stamp_lo;
 		filled_len = uncom_pkt->filled_len;
@@ -494,6 +512,29 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 			}
 		}
 	} else {
+		/*
+		 * A decoded picture the firmware had no output buffer for comes
+		 * back without a buffer address (VP9 sends one for a picture
+		 * still waiting for a buffer when FLUSH_ALL arrives). Every
+		 * capture buffer is queued with its IOVA, which is never 0, so
+		 * the packet names none of them, and its tag and offset (both 0)
+		 * would match capture buffer 0 if that one is queued. Drop it.
+		 * An EOS packet is left to the matching below.
+		 */
+		if (inst->domain == DECODER && !uncom_pkt->packet_buffer &&
+		    !(hfi_flags & HFI_BUFFERFLAG_EOS)) {
+			if (iris_hfi_gen1_returning_buffers(inst))
+				dev_dbg(core->dev,
+					"ftb done: picture without a buffer dropped (stream %u, filled %u, flags %#x)\n",
+					stream_id, filled_len, hfi_flags);
+			else
+				dev_warn_ratelimited(core->dev,
+						     "session %x: firmware returned a picture without a buffer (stream %u, filled %u, flags %#x, state %d, sub_state %#x)\n",
+						     inst->session_id, stream_id, filled_len,
+						     hfi_flags, inst->state, inst->sub_state);
+			return;
+		}
+
 		v4l2_m2m_for_each_dst_buf_safe(m2m_ctx, m2m_buffer, n) {
 			buf = to_iris_buffer(&m2m_buffer->vb);
 			if (!(buf->attr & BUF_ATTR_QUEUED))
@@ -572,8 +613,26 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	return;
 
 error:
+	if (iris_hfi_gen1_returning_buffers(inst)) {
+		/*
+		 * The driver has already given the buffer back to vb2, or it
+		 * is a DPB that came back before. Leave it alone: a returned
+		 * DPB is no longer marked queued, so the next capture streamon
+		 * releases and replaces it, and it never reaches the firmware
+		 * twice.
+		 */
+		dev_dbg(core->dev,
+			"ftb done: late return dropped (stream %u, tag %u, offset %u, filled %u, flags %#x, state %d, sub_state %#x)\n",
+			stream_id, output_tag, offset, filled_len, hfi_flags,
+			inst->state, inst->sub_state);
+		return;
+	}
+
+	dev_err_ratelimited(core->dev,
+			    "error in ftb done: no queued buffer (stream %u, tag %u, offset %u, filled %u, flags %#x, state %d, sub_state %#x)\n",
+			    stream_id, output_tag, offset, filled_len, hfi_flags,
+			    inst->state, inst->sub_state);
 	iris_inst_change_state(inst, IRIS_INST_ERROR);
-	dev_err(core->dev, "error in ftb done\n");
 }
 
 static enum iris_buffer_type iris_hfi_gen1_buf_type(struct iris_inst *inst, u32 type)
