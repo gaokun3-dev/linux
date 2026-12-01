@@ -726,11 +726,17 @@ static void ath11k_wow_undo_setup(struct ath11k *ar)
 	ath11k_dp_rx_pktlog_start(ar->ab);
 }
 
+/*
+ * Crash recovery rebuilds the rings under core_lock. Don't wait for that with
+ * the rtnl lock held: a recovery in progress means they aren't ready.
+ */
 static bool ath11k_wow_rings_ready(struct ath11k_base *ab)
 {
 	bool ready;
 
-	mutex_lock(&ab->core_lock);
+	if (!mutex_trylock(&ab->core_lock))
+		return false;
+
 	ready = !test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
 		ath11k_dp_rx_mon_status_allocated(ab);
 	mutex_unlock(&ab->core_lock);
@@ -752,7 +758,6 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 		return ret;
 	}
 
-	/* core_lock nests outside conf_mutex in crash recovery */
 	rings_ready = ath11k_wow_rings_ready(ar->ab);
 
 	mutex_lock(&ar->conf_mutex);
