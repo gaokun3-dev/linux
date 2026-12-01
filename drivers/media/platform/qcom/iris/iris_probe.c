@@ -269,6 +269,7 @@ static void iris_remove(struct platform_device *pdev)
 
 	iris_unreserve_iova_region(core->dev, core->iova_state);
 
+	mutex_destroy(&core->init_lock);
 	mutex_destroy(&core->lock);
 }
 
@@ -277,8 +278,7 @@ static void iris_sys_error_handler(struct work_struct *work)
 	struct iris_core *core =
 			container_of(work, struct iris_core, sys_error_handler.work);
 
-	iris_core_deinit(core);
-	iris_core_init(core);
+	iris_core_recover(core);
 }
 
 static int iris_probe(struct platform_device *pdev)
@@ -295,6 +295,7 @@ static int iris_probe(struct platform_device *pdev)
 
 	core->state = IRIS_CORE_DEINIT;
 	mutex_init(&core->lock);
+	mutex_init(&core->init_lock);
 	init_completion(&core->core_init_done);
 
 	core->response_packet = devm_kzalloc(core->dev, IFACEQ_CORE_PKT_SIZE, GFP_KERNEL);
