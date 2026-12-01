@@ -2822,6 +2822,7 @@ void ath11k_core_free(struct ath11k_base *ab)
 	destroy_workqueue(ab->workqueue_aux);
 	destroy_workqueue(ab->workqueue);
 	wakeup_source_unregister(ab->recovery_ws);
+	wakeup_source_unregister(ab->scan_ws);
 
 	kfree(ab);
 }
@@ -2848,6 +2849,8 @@ struct ath11k_base *ath11k_core_alloc(struct device *dev, size_t priv_size,
 
 	/* Without it recovery still works, just without holding off suspend. */
 	ab->recovery_ws = wakeup_source_register(dev, "ath11k_recovery");
+	/* Same for scans, see ath11k_mac_op_hw_scan(). */
+	ab->scan_ws = wakeup_source_register(dev, "ath11k_scan");
 
 	mutex_init(&ab->core_lock);
 	mutex_init(&ab->tbl_mtx_lock);
