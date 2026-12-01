@@ -171,6 +171,8 @@ struct hx_stats {
 	u32 frames_bad;         /* frames dropped: bad checksum or empty   */
 	u32 fw_resets;          /* frames flagging a firmware reset        */
 	u32 recoveries;         /* re-inits after bad frames or reads      */
+	u32 idle_cmds;          /* enter-IDLE commands sent                */
+	u32 idle_frames;        /* frames that came while the IC was idle  */
 	u32 frames;             /* frames processed                        */
 	u32 frames_reported;    /* frames with at least one stable contact */
 	u32 zones;              /* macro-zones found                       */
@@ -402,6 +404,10 @@ struct hx_algo {
 	s32  track_filter_mincutoff; /* One Euro cutoff at rest, mHz (0 = off) */
 	s32  track_filter_beta;    /* cutoff added per unit/s of speed, mHz */
 	s32  track_filter_dcutoff; /* cutoff of the speed estimate, mHz    */
+
+	/* ---- IC (himax-spi, not the algorithm) ---- */
+	s32  idle_ms;              /* untouched this long: IC to IDLE      */
+				   /* (<= 0 = never)                       */
 
 	/* ---- Diagnostics ---- */
 	struct hx_stats  stats;
