@@ -222,7 +222,31 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 				inst->flush_responses_pending++;
 				ret = iris_wait_for_session_response(inst, true);
 			}
+		} else if (READ_ONCE(iris_seek_mode) == 1 && V4L2_TYPE_IS_OUTPUT(plane) &&
+			   inst->state == IRIS_INST_INPUT_STREAMING &&
+			   inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
+			/*
+			 * OUTPUT streamoff after CAPTURE streamoff (a seek, or the first half of
+			 * a stop): flush and keep the session loaded and started, as venus
+			 * vdec_stop_output() does. The next streamon continues it;
+			 * iris_close() stops it if none comes.
+			 */
+			reinit_completion(&inst->flush_completion);
+
+			flush_pkt.shdr.hdr.size = sizeof(struct hfi_session_flush_pkt);
+			flush_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_FLUSH;
+			flush_pkt.shdr.session_id = inst->session_id;
+			flush_pkt.flush_type = HFI_FLUSH_ALL;
+
+			ret = iris_hfi_queue_cmd_write(core, &flush_pkt, flush_pkt.shdr.hdr.size);
+			if (!ret) {
+				inst->flush_responses_pending++;
+				ret = iris_wait_for_session_response(inst, true);
+			}
+			if (!ret)
+				inst->seek_resume = true;
 		} else if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
+			inst->seek_resume = false;
 			reinit_completion(&inst->completion);
 			iris_hfi_gen1_packet_session_cmd(inst, &pkt, HFI_CMD_SESSION_STOP);
 			ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
