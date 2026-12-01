@@ -93,6 +93,8 @@ struct hx_macro_zone {
 	u8  max_r;
 	u8  min_c;
 	u8  max_c;
+	bool is_palm;   /* set by hx_reject_palms(); the zone is kept */
+	u8 palm_rule;   /* which rule fired, 1-4; 0 = not a palm      */
 };
 
 /**
@@ -148,6 +150,8 @@ struct hx_algo {
 	u8   edge_min_area;        /* minimum zone area for an on-edge peak
 	                            * (1 = a lone border cell still counts) */
 	bool palm_enabled;         /* palm-rejection on/off                */
+	bool palm_zone_scan;       /* also look for peaks inside palm zones */
+	u16  palm_contact_area;    /* per-contact palm test; 0 = disabled   */
 	u8   palm_area_threshold;  /* area >= this → palm                  */
 	s32  palm_signal_threshold;/* signal_sum >= this → palm            */
 	s16  palm_density_low;     /* signal/area < this → palm            */
