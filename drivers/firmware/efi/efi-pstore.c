@@ -5,6 +5,8 @@
 #include <linux/pstore.h>
 #include <linux/slab.h>
 #include <linux/ucs2_string.h>
+#include <linux/notifier.h>
+#include <linux/workqueue.h>
 
 MODULE_IMPORT_NS("EFIVAR");
 
@@ -23,6 +25,47 @@ static bool efivars_pstore_disable =
 	IS_ENABLED(CONFIG_EFI_VARS_PSTORE_DEFAULT_DISABLE);
 
 module_param_named(pstore_disable, efivars_pstore_disable, bool, 0444);
+
+static int efivars_pstore_init(void);
+
+static void efi_pstore_init_work_fn(struct work_struct *work)
+{
+	efivars_pstore_init();
+}
+static DECLARE_WORK(efi_pstore_init_work, efi_pstore_init_work_fn);
+
+/*
+ * On platforms where the efivar operations are supplied by a driver that
+ * probes after this file's initcall -- e.g. sc8280xp laptops, where variable
+ * access goes through qcom_qseecom_uefisecapp and efivars is not registered
+ * until ~0.76s into boot -- efivars_pstore_init() runs too early, sees
+ * efivar_supports_writes() == false and silently gives up forever. Listen on
+ * the efivar ops notifier so the backend is registered as soon as variable
+ * access becomes available.
+ */
+static int efi_pstore_ops_notifier(struct notifier_block *nb,
+				   unsigned long event, void *data)
+{
+	switch (event) {
+	case EFIVAR_OPS_RDWR:
+		/*
+		 * Must not register from here: efivars_register() holds
+		 * efivars_lock across this notifier call, and pstore_register()
+		 * reaches efi_pstore_open() -> efivar_lock(), which takes the
+		 * very same semaphore. Defer to process context.
+		 */
+		schedule_work(&efi_pstore_init_work);
+		break;
+	default:
+		return NOTIFY_DONE;
+	}
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block efi_pstore_nb = {
+	.notifier_call = efi_pstore_ops_notifier,
+};
 
 static int efi_pstore_open(struct pstore_info *psi)
 {
@@ -228,8 +271,11 @@ static struct pstore_info efi_pstore_info = {
 	.erase		= efi_pstore_erase,
 };
 
-static __init int efivars_pstore_init(void)
+static int efivars_pstore_init(void)
 {
+	if (efi_pstore_info.bufsize)
+		return 0;
+
 	if (!efivar_supports_writes())
 		return 0;
 
@@ -271,8 +317,23 @@ static __exit void efivars_pstore_exit(void)
 	efi_pstore_info.bufsize = 0;
 }
 
-module_init(efivars_pstore_init);
-module_exit(efivars_pstore_exit);
+static int __init efi_pstore_module_init(void)
+{
+	blocking_notifier_chain_register(&efivar_ops_nh, &efi_pstore_nb);
+
+	/* efivars may already be up, in which case the notifier never fires. */
+	return efivars_pstore_init();
+}
+
+static void __exit efi_pstore_module_exit(void)
+{
+	blocking_notifier_chain_unregister(&efivar_ops_nh, &efi_pstore_nb);
+	cancel_work_sync(&efi_pstore_init_work);
+	efivars_pstore_exit();
+}
+
+module_init(efi_pstore_module_init);
+module_exit(efi_pstore_module_exit);
 
 MODULE_DESCRIPTION("EFI variable backend for pstore");
 MODULE_LICENSE("GPL");
