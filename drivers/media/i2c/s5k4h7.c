@@ -422,6 +422,14 @@ static int s5k4h7_set_ctrl(struct v4l2_ctrl *ctrl)
 					     ctrl_handler);
 	int ret;
 
+	/*
+	 * LINK_FREQ, HBLANK and PIXEL_RATE follow the mode and have no
+	 * register of their own; set_fmt changes them while the sensor may
+	 * still be powered.
+	 */
+	if (ctrl->flags & V4L2_CTRL_FLAG_READ_ONLY)
+		return 0;
+
 	if (ctrl->id == V4L2_CID_VBLANK)
 		s5k4h7_update_exposure_range(s5k4h7, ctrl->val);
 
@@ -634,6 +642,10 @@ static int s5k4h7_set_pad_format(struct v4l2_subdev *sd,
 	const struct s5k4h7_mode *mode;
 	s64 hblank, vblank;
 	int ret;
+
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+	    v4l2_subdev_is_streaming(sd))
+		return -EBUSY;
 
 	mode = v4l2_find_nearest_size(s5k4h7_modes, ARRAY_SIZE(s5k4h7_modes),
 				      width, height, fmt->format.width,
@@ -1084,9 +1096,8 @@ static void s5k4h7_remove(struct i2c_client *client)
 	}
 }
 
-static const struct dev_pm_ops s5k4h7_pm_ops = {
-	SET_RUNTIME_PM_OPS(s5k4h7_power_off, s5k4h7_power_on, NULL)
-};
+static DEFINE_RUNTIME_DEV_PM_OPS(s5k4h7_pm_ops, s5k4h7_power_off,
+				 s5k4h7_power_on, NULL);
 
 static const struct of_device_id s5k4h7_of_match[] = {
 	{ .compatible = "samsung,s5k4h7" },
@@ -1097,7 +1108,7 @@ MODULE_DEVICE_TABLE(of, s5k4h7_of_match);
 static struct i2c_driver s5k4h7_i2c_driver = {
 	.driver = {
 		.name = "s5k4h7",
-		.pm = &s5k4h7_pm_ops,
+		.pm = pm_ptr(&s5k4h7_pm_ops),
 		.of_match_table = s5k4h7_of_match,
 	},
 	.probe = s5k4h7_probe,
