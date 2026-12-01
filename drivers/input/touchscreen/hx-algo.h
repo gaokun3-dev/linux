@@ -25,6 +25,18 @@
 /* Maximum simultaneous reported contacts. */
 #define HIMAX_MAX_TOUCH 10
 
+/*
+ * Upper limits of the hand_* tunables; sysfs rejects larger values.
+ * hand_age saturates at U8_MAX, which reads as "not hand", so the hold has
+ * to stay well below it; the same goes for the landing window, which is
+ * compared with the saturating track age.  Every dilation pass scans up to
+ * 2 * margin + 1 cells per cell.
+ */
+#define HX_HAND_MARGIN_MAX      8       /* cells, ~3.5 cm */
+#define HX_HAND_HOLD_MAX        120     /* frames, ~1 s at 120 Hz */
+#define HX_HAND_LAND_FRAMES_MAX 60      /* frames, ~0.5 s */
+#define HX_HAND_LAND_DIST_MAX   HX_COLS /* cells: the whole panel */
+
 /**
  * struct hx_peak - single detected local-maximum candidate.
  * @r:          row in the grid (0-based)
@@ -32,6 +44,7 @@
  * @z:          signal value at the peak
  * @nbr_sum:    sum of all 8-neighbour signals (used for Z8 filter)
  * @zone_area:  area of the macro-zone this peak belongs to
+ * @zone_id:    hx_macro_zone::id of that zone
  */
 struct hx_peak {
 	u8  r;
@@ -39,6 +52,7 @@ struct hx_peak {
 	s16 z;
 	s32 nbr_sum;
 	u16 zone_area;
+	u8  zone_id;
 };
 
 /**
@@ -66,6 +80,7 @@ struct hx_contact {
  * @age:        frames the slot has been active
  * @missed:     consecutive frames the slot had no matching detection
  * @debounce:   remaining debounce frames before the slot is reported
+ * @palm:       HX_TRK_PALM_* once the track turned out to be part of a hand
  */
 struct hx_track {
 	bool active;
@@ -77,7 +92,17 @@ struct hx_track {
 	u8   age;
 	u8   missed;
 	u8   debounce;
+	u8   palm;
 };
+
+/*
+ * A reported track that turns out to be part of a hand is not lifted: a
+ * lift after a press is a tap.  It is reported once more with
+ * MT_TOOL_PALM, which userspace takes as "cancel this contact", and
+ * released on the following frame.
+ */
+#define HX_TRK_PALM_NEW   1  /* flagged this frame, report as palm      */
+#define HX_TRK_PALM_SENT  2  /* reported as palm, release on next frame */
 
 /**
  * struct hx_macro_zone - contiguous above-threshold region.
@@ -96,6 +121,7 @@ struct hx_macro_zone {
 	u8  max_c;
 	bool is_palm;   /* set by hx_reject_palms(); the zone is kept */
 	u8 palm_rule;   /* which rule fired, 1-4; 0 = not a palm      */
+	u8 id;          /* per-frame id, as stored in hx_algo::zone_of */
 };
 
 /* Number of recent contact births kept for inspection. */
@@ -129,6 +155,10 @@ struct hx_stats {
 	u32 tracks_jump;        /* released by jump detection              */
 	u32 tracks_guard_kill;  /* killed by track_active_guard            */
 	u32 tracks_lost;        /* released after track_lost_frames        */
+	u32 hand_lands;         /* a palm appeared after a quiet spell     */
+	u32 hand_peaks;         /* peaks dropped as part of a hand         */
+	u32 hand_cancel_map;    /* tracks cancelled inside the hand map    */
+	u32 hand_cancel_land;   /* tracks cancelled landing with a palm    */
 	u8  max_contacts;       /* most simultaneous stable contacts seen  */
 };
 
@@ -167,6 +197,7 @@ struct hx_algo {
 
 	/* ---- Scratch buffers (shared between pipeline stages) ---- */
 	u8  visited[HX_PIXELS];              /* BFS visited flags           */
+	u8  zone_of[HX_PIXELS];              /* hx_macro_zone::id per pixel */
 	u8  zone_map[HX_PIXELS];             /* per-pixel zone-ID map       */
 	u16 bfs_queue[HX_PIXELS];            /* ring-buffer BFS queue       */
 
@@ -187,6 +218,16 @@ struct hx_algo {
 	struct hx_track tracks[HIMAX_MAX_TOUCH];
 	bool touch_active;
 	u8   touch_start_frames;
+
+	/* ---- Hand map (hx_hand_update / hx_hand_filter) ---- */
+	u8   hand_age[HX_PIXELS];  /* frames since the cell was hand; 255 = not */
+	u8   hand_mark[HX_PIXELS]; /* scratch: cells to mark this pass        */
+	u8   mark_id[256];         /* scratch: zone ids to mark this pass     */
+	u8   hand_tmp[HX_PIXELS];  /* scratch for the dilation                */
+	u32  frame_seq;
+	u32  palm_seen_seq;        /* last frame with a palm zone             */
+	u32  palm_land_seq;        /* first frame of the current palm         */
+	bool palm_seen;
 
 	/* ---- Tunable parameters (sysfs-writable, atomically updated) ---- */
 	/* Preprocessing */
@@ -212,6 +253,11 @@ struct hx_algo {
 	u8   palm_area_threshold;  /* area >= this → palm                  */
 	s32  palm_signal_threshold;/* signal_sum >= this → palm            */
 	s16  palm_density_low;     /* signal/area < this → palm            */
+	bool hand_enabled;         /* hand map + palm cancel on/off        */
+	u8   hand_margin;          /* cells added around palm/hand zones   */
+	u8   hand_hold_frames;     /* how long a cell stays hand           */
+	u8   hand_land_frames;     /* window around a palm landing         */
+	u8   hand_land_dist;       /* reach from a landing palm, in cells  */
 	/* Pressure / touch-major reporting */
 	bool pressure_enabled;     /* report PRESSURE + TOUCH_MAJOR        */
 	/* Edge compensation */
@@ -248,8 +294,17 @@ void hx_detect_macro_zones(struct hx_algo *algo);
 /* Phase 2B: palm rejection */
 void hx_reject_palms(struct hx_algo *algo);
 
+/* Forget the hand map; with the tracks, on panel reset and power down */
+void hx_hand_reset(struct hx_algo *algo);
+
+/* Phase 2B½: record palm zones in the hand map */
+void hx_hand_update(struct hx_algo *algo);
+
 /* Phase 2C: peak detection within surviving zones */
 void hx_detect_peaks(struct hx_algo *algo);
+
+/* Phase 2C½: drop hand peaks, flag hand tracks for cancellation */
+void hx_hand_filter(struct hx_algo *algo);
 
 /* Phase 2D: zone expansion + weighted centroid → contacts → output positions */
 void hx_expand_and_resolve(struct hx_algo *algo,
