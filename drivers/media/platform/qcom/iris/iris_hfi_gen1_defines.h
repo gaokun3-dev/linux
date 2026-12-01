@@ -505,6 +505,9 @@ struct hfi_max_num_b_frames {
 	u32 max_num_b_frames;
 };
 
+/* P-frame count Qualcomm's drivers send in hfi_intra_period for an unlimited GOP */
+#define HFI_INTRA_PERIOD_MAX_PFRAMES	0x0fffffff
+
 struct hfi_intra_period {
 	u32 pframes;
 	u32 bframes;
