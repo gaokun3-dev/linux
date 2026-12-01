@@ -440,8 +440,12 @@ int iris_vdec_streamon_output(struct iris_inst *inst)
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
 	int ret;
 
-	/* seek_mode=1: the output port is configured and running, only the DPBs go back */
-	if (!inst->seek_resume) {
+	/*
+	 * seek_mode=1: the output port is configured and running, only the DPBs go back.
+	 * Not after a source change: a flush before the first CAPTURE streamon leaves
+	 * seek_resume set with an output port that was never configured.
+	 */
+	if (!inst->seek_resume || inst->sub_state & IRIS_INST_SUB_FIRST_IPSC) {
 		ret = hfi_ops->session_set_config_params(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 		if (ret)
 			return ret;
