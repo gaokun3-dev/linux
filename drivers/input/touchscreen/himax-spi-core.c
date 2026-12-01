@@ -686,6 +686,14 @@ static int himax_input_dev_config(struct himax_ts_data *ts)
 	 */
 	input_abs_set_res(ts->input_dev, ABS_MT_POSITION_X, HX_RES_UNITS_PER_MM);
 	input_abs_set_res(ts->input_dev, ABS_MT_POSITION_Y, HX_RES_UNITS_PER_MM);
+
+	/*
+	 * Contacts that turn out to be part of a hand are reported once as
+	 * MT_TOOL_PALM before they are released (hx_hand_filter()); without
+	 * the axis the input core would drop that event and the contact would
+	 * end in a plain lift, i.e. a tap.
+	 */
+	input_set_abs_params(ts->input_dev, ABS_MT_TOOL_TYPE, 0, MT_TOOL_MAX, 0, 0);
 	// TODO: derive from a model of the data around touch points
 	if (!disable_pressure) {
 		input_set_abs_params(ts->input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
@@ -717,6 +725,7 @@ static void himax_release_all_touches(struct himax_ts_data *ts)
 		ts->algo->touch_start_frames = 0;
 		ts->algo->touch_active = false;
 		ts->algo->iir_initialized = false;
+		hx_hand_reset(ts->algo);
 	}
 
 	if (ts->input_dev)
@@ -1010,6 +1019,30 @@ static ssize_t _name##_store(struct device *dev,			\
 }									\
 static DEVICE_ATTR_RW(_name)
 
+/* u8 tunable with an upper limit; larger values are rejected */
+#define HX_ALGO_ATTR_U8_MAX_RW(_name, _max)				\
+static ssize_t _name##_show(struct device *dev,				\
+			    struct device_attribute *attr, char *buf)	\
+{									\
+	struct himax_ts_data *ts = dev_get_drvdata(dev);		\
+	return sysfs_emit(buf, "%u\n", (unsigned int)ts->algo->_name);	\
+}									\
+static ssize_t _name##_store(struct device *dev,			\
+			     struct device_attribute *attr,		\
+			     const char *buf, size_t count)		\
+{									\
+	struct himax_ts_data *ts = dev_get_drvdata(dev);		\
+	u8 val;								\
+	int ret = kstrtou8(buf, 0, &val);				\
+	if (ret)							\
+		return ret;						\
+	if (val > (_max))						\
+		return -EINVAL;						\
+	ts->algo->_name = val;						\
+	return count;							\
+}									\
+static DEVICE_ATTR_RW(_name)
+
 #define HX_ALGO_ATTR_S32_RW(_name)					\
 static ssize_t _name##_show(struct device *dev,				\
 			    struct device_attribute *attr, char *buf)	\
@@ -1052,6 +1085,12 @@ HX_ALGO_ATTR_U16_RW(palm_contact_area);
 HX_ALGO_ATTR_U8_RW(palm_area_threshold);
 HX_ALGO_ATTR_S32_RW(palm_signal_threshold);
 HX_ALGO_ATTR_S16_RW(palm_density_low);
+/* Hand map */
+HX_ALGO_ATTR_BOOL_RW(hand_enabled);
+HX_ALGO_ATTR_U8_MAX_RW(hand_margin, HX_HAND_MARGIN_MAX);
+HX_ALGO_ATTR_U8_MAX_RW(hand_hold_frames, HX_HAND_HOLD_MAX);
+HX_ALGO_ATTR_U8_MAX_RW(hand_land_frames, HX_HAND_LAND_FRAMES_MAX);
+HX_ALGO_ATTR_U8_MAX_RW(hand_land_dist, HX_HAND_LAND_DIST_MAX);
 /* Pressure / touch-major reporting */
 HX_ALGO_ATTR_BOOL_RW(pressure_enabled);
 /* Edge compensation */
@@ -1102,6 +1141,10 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 	n += sysfs_emit_at(buf, n, "tracks_jump       %u\n", st->tracks_jump);
 	n += sysfs_emit_at(buf, n, "tracks_guard_kill %u\n", st->tracks_guard_kill);
 	n += sysfs_emit_at(buf, n, "tracks_lost       %u\n", st->tracks_lost);
+	n += sysfs_emit_at(buf, n, "hand_lands        %u\n", st->hand_lands);
+	n += sysfs_emit_at(buf, n, "hand_peaks        %u\n", st->hand_peaks);
+	n += sysfs_emit_at(buf, n, "hand_cancel_map   %u\n", st->hand_cancel_map);
+	n += sysfs_emit_at(buf, n, "hand_cancel_land  %u\n", st->hand_cancel_land);
 	n += sysfs_emit_at(buf, n, "max_contacts      %u\n", st->max_contacts);
 	return n;
 }
@@ -1162,6 +1205,11 @@ static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_palm_area_threshold.attr,
 	&dev_attr_palm_signal_threshold.attr,
 	&dev_attr_palm_density_low.attr,
+	&dev_attr_hand_enabled.attr,
+	&dev_attr_hand_margin.attr,
+	&dev_attr_hand_hold_frames.attr,
+	&dev_attr_hand_land_frames.attr,
+	&dev_attr_hand_land_dist.attr,
 	&dev_attr_pressure_enabled.attr,
 	&dev_attr_edge_comp_enabled.attr,
 	&dev_attr_edge_boost_pct.attr,
@@ -1299,7 +1347,9 @@ static void himax_report_tracked_state(struct himax_ts_data *ts, bool report_on)
 			  ts->algo->tracks[i].debounce == 0;
 
 		input_mt_slot(ts->input_dev, i);
-		input_mt_report_slot_state(ts->input_dev, MT_TOOL_FINGER, on);
+		input_mt_report_slot_state(ts->input_dev,
+					   ts->algo->tracks[i].palm ?
+					   MT_TOOL_PALM : MT_TOOL_FINGER, on);
 		if (!on)
 			continue;
 
@@ -1362,7 +1412,9 @@ static irqreturn_t himax_ts_thread(int irq, void *data)
 
 	hx_detect_macro_zones(algo);
 	hx_reject_palms(algo);
+	hx_hand_update(algo);
 	hx_detect_peaks(algo);
+	hx_hand_filter(algo);
 	hx_expand_and_resolve(algo, pos, &cnt);
 	hx_track_contacts(algo, pos, cnt);
 	stable_cnt = hx_count_stable_tracks(algo);

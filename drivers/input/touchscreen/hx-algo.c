@@ -53,6 +53,12 @@ void hx_algo_init_defaults(struct hx_algo *algo)
 	algo->palm_area_threshold    = 50;
 	algo->palm_signal_threshold  = 80000;
 	algo->palm_density_low       = 400;
+	algo->hand_enabled       = true;
+	algo->hand_margin        = 2;   /* ~9 mm around a palm or hand blob  */
+	algo->hand_hold_frames   = 36;  /* ~300 ms at 120 Hz                 */
+	algo->hand_land_frames   = 12;  /* ~100 ms either side of a landing  */
+	algo->hand_land_dist     = 25;  /* ~11 cm: a flat hand's fingertips  */
+	hx_hand_reset(algo);
 	algo->pressure_enabled   = false;
 	algo->edge_comp_enabled = true;
 	algo->edge_boost_pct   = 50;   /* 50% signal boost on border pixels  */
@@ -342,8 +348,10 @@ void hx_detect_macro_zones(struct hx_algo *algo)
 	static const int dc[] = {-1,  0,  1, -1, 1, -1, 0, 1};
 	u16 head, tail;
 	int r, c, d;
+	u8 next_id = 0;
 
 	memset(algo->visited, 0, sizeof(algo->visited));
+	memset(algo->zone_of, 0, sizeof(algo->zone_of));
 	algo->zone_count = 0;
 
 	for (r = 0; r < HX_ROWS; r++) {
@@ -388,6 +396,11 @@ void hx_detect_macro_zones(struct hx_algo *algo)
 			zone->signal_sum = 0;
 			zone->is_palm    = false;
 			zone->palm_rule  = 0;
+			/*
+			 * Ids are unique within the frame, also across eviction;
+			 * past 255 zones the rest share id 0, i.e. "no zone".
+			 */
+			zone->id = next_id < U8_MAX ? ++next_id : 0;
 			zone->min_r = r;  zone->max_r = r;
 			zone->min_c = c;  zone->max_c = c;
 
@@ -406,6 +419,7 @@ void hx_detect_macro_zones(struct hx_algo *algo)
 				if (zone->area < HX_ZONE_PX_MAX)
 					zone->pixels[zone->area] = ci;
 				zone->area++;
+				algo->zone_of[ci] = zone->id;
 				if (sig > 0)
 					zone->signal_sum += sig;
 
@@ -522,6 +536,296 @@ next:
 		if (reject)
 			algo->stats.palm_rule[rule]++;
 	}
+}
+
+/* ======================================================================== */
+/* Phase 2B½ / 2C½ — hand map                                               */
+/*                                                                           */
+/* The palm rules above only ever catch the heel of the hand.  The rest of  */
+/* a resting hand reaches the panel as fingertip-sized islands -- curled    */
+/* fingers, knuckles, the fingers of a flat hand -- that no per-zone rule   */
+/* can tell from a finger, and the palm itself passes through fingertip     */
+/* size while it lands and while it lifts.  Each of those became a short    */
+/* contact, and a press followed by a lift is a tap.                        */
+/*                                                                           */
+/* hand_age[] remembers where the hand has been: 0 = hand this frame,       */
+/* n = n frames ago, U8_MAX = not within the last 255 frames.  Palm zones   */
+/* are written into it every frame (hx_hand_update), together with the      */
+/* zone of every peak that falls inside it (hx_hand_filter), so a blob      */
+/* that belongs to the hand keeps itself marked for as long as it stays     */
+/* down and for hand_hold_frames after.  A palm appearing after a quiet     */
+/* spell is a landing; peaks and young tracks near it within                */
+/* hand_land_frames belong to the same hand.                                */
+/*                                                                           */
+/* Nothing changes until a palm zone shows up, so finger-only use takes     */
+/* none of these paths.                                                     */
+/* ======================================================================== */
+
+static void hx_reset_track(struct hx_track *trk);
+
+void hx_hand_reset(struct hx_algo *algo)
+{
+	memset(algo->hand_age, U8_MAX, sizeof(algo->hand_age));
+	algo->palm_seen = false;
+}
+
+/*
+ * Zones are collected in mark_id[] and marked in one pass over the grid,
+ * so a frame with many hand blobs costs no more than one with a few.
+ * Id 0 ("no zone") is never set.
+ */
+static inline void hx_want_zone(struct hx_algo *algo, u8 id)
+{
+	if (id)
+		algo->mark_id[id] = 1;
+}
+
+static void hx_mark_wanted(struct hx_algo *algo)
+{
+	int i;
+
+	for (i = 0; i < HX_PIXELS; i++)
+		if (algo->mark_id[algo->zone_of[i]])
+			algo->hand_mark[i] = 1;
+	memset(algo->mark_id, 0, sizeof(algo->mark_id));
+}
+
+/* Mark the square of hand_margin cells around (r, c). */
+static void hx_mark_around(struct hx_algo *algo, int r, int c)
+{
+	int m = algo->hand_margin, dr, dc;
+
+	for (dr = -m; dr <= m; dr++)
+		for (dc = -m; dc <= m; dc++) {
+			int nr = r + dr, nc = c + dc;
+
+			if (nr >= 0 && nr < HX_ROWS && nc >= 0 && nc < HX_COLS)
+				algo->hand_mark[nr * HX_COLS + nc] = 1;
+		}
+}
+
+/* Grow hand_mark[] by hand_margin cells (square), write it to hand_age[]. */
+static void hx_hand_commit(struct hx_algo *algo)
+{
+	int m = algo->hand_margin, r, c, k;
+
+	/* separable max filter: rows into hand_tmp, then columns back */
+	for (r = 0; r < HX_ROWS; r++)
+		for (c = 0; c < HX_COLS; c++) {
+			u8 v = 0;
+
+			for (k = max(c - m, 0); k <= min(c + m, HX_COLS - 1) && !v; k++)
+				v = algo->hand_mark[r * HX_COLS + k];
+			algo->hand_tmp[r * HX_COLS + c] = v;
+		}
+	for (r = 0; r < HX_ROWS; r++)
+		for (c = 0; c < HX_COLS; c++) {
+			u8 v = 0;
+
+			for (k = max(r - m, 0); k <= min(r + m, HX_ROWS - 1) && !v; k++)
+				v = algo->hand_tmp[k * HX_COLS + c];
+			if (v)
+				algo->hand_age[r * HX_COLS + c] = 0;
+		}
+}
+
+/* Within hand_land_dist cells (Chebyshev) of a palm zone's bounding box. */
+static bool hx_near_palm(const struct hx_algo *algo, int r, int c)
+{
+	int d = algo->hand_land_dist;
+	u8 i;
+
+	for (i = 0; i < algo->zone_count; i++) {
+		const struct hx_macro_zone *z = &algo->zones[i];
+
+		if (z->is_palm &&
+		    r >= z->min_r - d && r <= z->max_r + d &&
+		    c >= z->min_c - d && c <= z->max_c + d)
+			return true;
+	}
+	return false;
+}
+
+/* Grid cell under a track; inverse of the mapping in hx_expand_and_resolve(). */
+static void hx_track_cell(const struct hx_track *trk, int *r, int *c)
+{
+	*c = clamp_t(int, (trk->x * 6) >> 8, 0, HX_COLS - 1);
+	*r = clamp_t(int, ((trk->y * 32) / 5) >> 8, 0, HX_ROWS - 1);
+}
+
+/*
+ * A finger that has been down for longer than a landing lasts is left to
+ * the "inside the hand now" test alone.  Without this, resting a palm
+ * while holding a finger, or dragging a finger across the spot a palm
+ * just left, would drop that finger's peaks, and its track would end in
+ * a plain lift.
+ */
+static bool hx_established(const struct hx_algo *algo, const struct hx_track *trk)
+{
+	return trk->active && !trk->palm && !trk->debounce &&
+	       trk->age > algo->hand_land_frames;
+}
+
+static bool hx_near_established(const struct hx_algo *algo, int r, int c)
+{
+	int i;
+
+	for (i = 0; i < HIMAX_MAX_TOUCH; i++) {
+		const struct hx_track *trk = &algo->tracks[i];
+		int tr, tc;
+
+		if (!hx_established(algo, trk))
+			continue;
+		hx_track_cell(trk, &tr, &tc);
+		if (abs(tr - r) <= 2 && abs(tc - c) <= 2)
+			return true;
+	}
+	return false;
+}
+
+void hx_hand_update(struct hx_algo *algo)
+{
+	bool palm_now = false;
+	u8 i;
+	int k;
+
+	algo->frame_seq++;
+	for (k = 0; k < HX_PIXELS; k++)
+		if (algo->hand_age[k] < U8_MAX)
+			algo->hand_age[k]++;
+
+	if (!algo->hand_enabled)
+		return;
+
+	memset(algo->hand_mark, 0, sizeof(algo->hand_mark));
+	for (i = 0; i < algo->zone_count; i++) {
+		if (!algo->zones[i].is_palm)
+			continue;
+		palm_now = true;
+		hx_want_zone(algo, algo->zones[i].id);
+	}
+	if (!palm_now)
+		return;
+
+	if (!algo->palm_seen ||
+	    algo->frame_seq - algo->palm_seen_seq > algo->hand_hold_frames) {
+		algo->palm_land_seq = algo->frame_seq;
+		algo->stats.hand_lands++;
+	}
+	algo->palm_seen = true;
+	algo->palm_seen_seq = algo->frame_seq;
+
+	/*
+	 * While a palm lands, every blob in its reach is the same hand -- the
+	 * fingers of a flat hand come down with it, often before the heel is
+	 * large enough to count as a palm, and later flicker around the peak
+	 * threshold.  Marking them now, peak or not, lets the hand map follow
+	 * them from then on.  A zone holding an established finger is left
+	 * alone.
+	 */
+	if (algo->frame_seq - algo->palm_land_seq <= algo->hand_land_frames) {
+		for (i = 0; i < algo->zone_count; i++) {
+			const struct hx_macro_zone *z = &algo->zones[i];
+			bool keep = false;
+			int j;
+
+			if (z->is_palm ||
+			    !hx_near_palm(algo, (z->min_r + z->max_r) / 2,
+					  (z->min_c + z->max_c) / 2))
+				continue;
+			for (j = 0; j < HIMAX_MAX_TOUCH && !keep; j++) {
+				int tr, tc;
+
+				if (!hx_established(algo, &algo->tracks[j]))
+					continue;
+				hx_track_cell(&algo->tracks[j], &tr, &tc);
+				keep = algo->zone_of[tr * HX_COLS + tc] == z->id;
+			}
+			if (!keep)
+				hx_want_zone(algo, z->id);
+		}
+	}
+	hx_mark_wanted(algo);
+	hx_hand_commit(algo);
+}
+
+void hx_hand_filter(struct hx_algo *algo)
+{
+	bool landing;
+	u8 dst = 0, i;
+
+	if (!algo->hand_enabled)
+		return;
+
+	landing = algo->palm_seen &&
+		  algo->frame_seq - algo->palm_land_seq <= algo->hand_land_frames &&
+		  algo->frame_seq == algo->palm_seen_seq;
+
+	/*
+	 * Peaks: inside the hand now, or -- unless an established finger is
+	 * right there -- inside the remembered hand or near a landing palm.
+	 */
+	memset(algo->hand_mark, 0, sizeof(algo->hand_mark));
+	for (i = 0; i < algo->peak_count; i++) {
+		struct hx_peak *p = &algo->peaks[i];
+		int idx = p->r * HX_COLS + p->c;
+		bool hand;
+
+		if (algo->hand_age[idx] == 0)
+			hand = true;
+		else if (hx_near_established(algo, p->r, p->c))
+			hand = false;
+		else
+			hand = algo->hand_age[idx] <= algo->hand_hold_frames ||
+			       (landing && hx_near_palm(algo, p->r, p->c));
+		if (!hand) {
+			algo->peaks[dst++] = *p;
+			continue;
+		}
+		algo->stats.hand_peaks++;
+		hx_want_zone(algo, p->zone_id);
+	}
+	algo->peak_count = dst;
+	hx_mark_wanted(algo);
+	hx_hand_commit(algo);
+
+	/*
+	 * Tracks: one that now sits in the hand is the contact whose blob just
+	 * grew into a palm or merged with one; a young one near a landing palm
+	 * touched down with it.  Reported tracks are cancelled, the rest are
+	 * dropped before anyone saw them.
+	 */
+	memset(algo->hand_mark, 0, sizeof(algo->hand_mark));
+	for (i = 0; i < HIMAX_MAX_TOUCH; i++) {
+		struct hx_track *trk = &algo->tracks[i];
+		bool land;
+		int r, c;
+
+		if (!trk->active || trk->palm)
+			continue;
+		hx_track_cell(trk, &r, &c);
+		if (landing && trk->age <= algo->hand_land_frames &&
+		    hx_near_palm(algo, r, c)) {
+			land = true;
+			/* keep its blob suppressed from the next frame on */
+			hx_mark_around(algo, r, c);
+		} else if (algo->hand_age[r * HX_COLS + c] == 0) {
+			land = false;
+		} else {
+			continue;
+		}
+
+		if (trk->debounce) {
+			hx_reset_track(trk);
+			continue;
+		}
+		trk->palm = HX_TRK_PALM_NEW;
+		if (land)
+			algo->stats.hand_cancel_land++;
+		else
+			algo->stats.hand_cancel_map++;
+	}
+	hx_hand_commit(algo);
 }
 
 /* ======================================================================== */
@@ -675,6 +979,7 @@ void hx_detect_peaks(struct hx_algo *algo)
 				.z         = v,
 				.nbr_sum   = nbr_sum,
 				.zone_area = zone->area,
+				.zone_id   = zone->id,
 			};
 			algo->stats.peaks_raw++;
 			hx_insert_peak(algo, &peak);
@@ -1117,13 +1422,27 @@ void hx_track_contacts(struct hx_algo *algo,
 	int i, j, k;
 
 	/*
+	 * A track reported as a palm last frame has served its purpose; one
+	 * flagged this frame is held for exactly one report as a palm.
+	 * Neither takes part in matching.
+	 */
+	for (i = 0; i < HIMAX_MAX_TOUCH; i++) {
+		struct hx_track *trk = &algo->tracks[i];
+
+		if (trk->palm == HX_TRK_PALM_SENT)
+			hx_reset_track(trk);
+		else if (trk->palm == HX_TRK_PALM_NEW)
+			track_matched[i] = true;
+	}
+
+	/*
 	 * Build a candidate list of (track, detection) pairs within the
 	 * maximum allowed squared distance.
 	 */
 	for (i = 0; i < HIMAX_MAX_TOUCH; i++) {
 		struct hx_track *trk = &algo->tracks[i];
 
-		if (!trk->active)
+		if (!trk->active || trk->palm)
 			continue;
 
 		for (j = 0; j < det_cnt; j++) {
@@ -1165,7 +1484,7 @@ void hx_track_contacts(struct hx_algo *algo,
 			continue;
 
 		trk = &algo->tracks[m->track_idx];
-		if (!trk->active)
+		if (!trk->active || trk->palm)
 			continue;
 
 		/* Jump detection: a detection that lands far from where this
@@ -1291,6 +1610,11 @@ void hx_track_contacts(struct hx_algo *algo,
 			algo->newlog_head = (algo->newlog_head + 1) % HX_NEWLOG;
 		}
 	}
+
+	/* This frame's report carries the palm; the next call releases it. */
+	for (i = 0; i < HIMAX_MAX_TOUCH; i++)
+		if (algo->tracks[i].palm == HX_TRK_PALM_NEW)
+			algo->tracks[i].palm = HX_TRK_PALM_SENT;
 }
 
 int hx_count_stable_tracks(struct hx_algo *algo)
