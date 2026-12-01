@@ -45,6 +45,8 @@ void hx_algo_init_defaults(struct hx_algo *algo)
 	algo->iir_gate_ratio_q8  = 26;
 	algo->macro_threshold    = 800;
 	algo->peak_threshold     = 800;
+	algo->iso_nbr_ratio_q8   = 8;    /* legacy (z >> 5) behaviour  */
+	algo->edge_min_area      = 1;    /* legacy: border cell exempt */
 	algo->palm_enabled       = true;
 	algo->palm_area_threshold    = 50;
 	algo->palm_signal_threshold  = 80000;
@@ -437,7 +439,13 @@ void hx_reject_palms(struct hx_algo *algo)
 		}
 
 		/* Rule 3: density = signal_sum / area < palm_density_low
-		 *         Rewritten without division: signal_sum < low * area */
+		 *         Rewritten without division: signal_sum < low * area
+		 *
+		 * NOTE: inert unless palm_density_low > macro_threshold.  Every
+		 * pixel in a zone is >= macro_threshold by BFS construction, so
+		 * signal_sum >= macro_threshold * area always holds; with the
+		 * shipped defaults (400 vs 800) this test can never be true.
+		 */
 		if (z->area >= 20 &&
 		    z->signal_sum < (s32)algo->palm_density_low * z->area) {
 			reject = true;
@@ -607,18 +615,48 @@ void hx_detect_peaks(struct hx_algo *algo)
 		}
 	}
 
-	/* --- Z8 isolation filter: (z >> 5) > nbr_sum → isolated spike --- */
+	/*
+	 * Isolated-spike filter.
+	 *
+	 * A real fingertip lifts its eight neighbours with it, so nbr_sum runs
+	 * a few times the peak value; impulse noise does not.  Express the
+	 * gate as a fraction of the peak in Q8:
+	 *
+	 *	keep when  nbr_sum * 256 >= z * iso_nbr_ratio_q8
+	 *
+	 * The historical test was (z >> 5) <= nbr_sum, i.e. a ratio of 8/256.
+	 * For a peak sitting at the 800 threshold that only rejects a spike
+	 * whose eight neighbours sum to under 25, which ambient noise clears
+	 * easily -- in practice it never fired.  The default below reproduces
+	 * it exactly; raise it (128 = neighbours must carry half the peak) to
+	 * actually reject single-cell contacts.
+	 */
 	{
 		u8 dst = 0, i;
 
 		for (i = 0; i < algo->peak_count; i++) {
-			if ((algo->peaks[i].z >> 5) <= algo->peaks[i].nbr_sum)
+			s64 have = (s64)algo->peaks[i].nbr_sum * 256;
+			s64 need = (s64)algo->peaks[i].z * algo->iso_nbr_ratio_q8;
+
+			if (have >= need)
 				algo->peaks[dst++] = algo->peaks[i];
 		}
 		algo->peak_count = dst;
 	}
 
-	/* --- Zone minimum-area filter: area < 2 → reject (except edge peaks) --- */
+	/*
+	 * Minimum-area filter.
+	 *
+	 * Away from the border a contact must occupy at least two cells.  On
+	 * the border the historical code exempted the peak outright, because
+	 * a finger there has half its footprint off-grid -- but that
+	 * exemption is also the cheapest route from one noisy border cell to
+	 * a reported touch, and hx_edge_boost() has just scaled border cells
+	 * by 1 + edge_boost_pct/100 (corners twice, multiplicatively).
+	 * edge_min_area makes the exemption tunable: 1 is the historical
+	 * behaviour, 2 requires a border contact to have at least one
+	 * above-threshold neighbour.
+	 */
 	{
 		u8 dst = 0, i;
 
@@ -627,8 +665,9 @@ void hx_detect_peaks(struct hx_algo *algo)
 					algo->peaks[i].r == HX_ROWS - 1 ||
 					algo->peaks[i].c == 0 ||
 					algo->peaks[i].c == HX_COLS - 1);
+			u16 min_area = on_edge ? algo->edge_min_area : 2;
 
-			if (algo->peaks[i].zone_area >= 2 || on_edge)
+			if (algo->peaks[i].zone_area >= min_area)
 				algo->peaks[dst++] = algo->peaks[i];
 		}
 		algo->peak_count = dst;

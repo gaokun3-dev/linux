@@ -140,6 +140,10 @@ struct hx_algo {
 	/* Detection */
 	s16  macro_threshold;      /* minimum pixel value to seed BFS      */
 	s16  peak_threshold;       /* minimum peak signal                  */
+	u16  iso_nbr_ratio_q8;     /* isolated-spike gate: keep a peak only
+	                            * when nbr_sum * 256 >= z * this        */
+	u8   edge_min_area;        /* minimum zone area for an on-edge peak
+	                            * (1 = a lone border cell still counts) */
 	bool palm_enabled;         /* palm-rejection on/off                */
 	u8   palm_area_threshold;  /* area >= this → palm                  */
 	s32  palm_signal_threshold;/* signal_sum >= this → palm            */
