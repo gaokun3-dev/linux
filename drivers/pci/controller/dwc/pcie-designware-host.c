@@ -1321,6 +1321,34 @@ stop_link:
 }
 EXPORT_SYMBOL_GPL(dw_pcie_suspend_noirq);
 
+static int dw_pcie_find_nvme(struct pci_dev *pdev, void *data)
+{
+	bool *found = data;
+
+	if (pdev->class == PCI_CLASS_STORAGE_EXPRESS)
+		*found = true;
+
+	return 0;
+}
+
+/*
+ * The system runs from the NVMe disk. Restart now, before anything below the
+ * Root Port is resumed: only the config accesses are guarded against a dead
+ * link, the BARs aren't.
+ */
+static void dw_pcie_resume_link_lost(struct dw_pcie *pci)
+{
+	bool nvme = false;
+
+	if (!pci->link_up_at_suspend)
+		return;
+
+	pci_walk_bus(pci->pp.bridge->bus, dw_pcie_find_nvme, &nvme);
+	if (nvme)
+		panic("%s: link to the NVMe disk lost on resume\n",
+		      dev_name(pci->dev));
+}
+
 int dw_pcie_resume_noirq(struct dw_pcie *pci)
 {
 	bool retry = pci->link_up_at_suspend;
@@ -1334,6 +1362,7 @@ bring_up:
 		ret = pci->pp.ops->init(&pci->pp);
 		if (ret) {
 			dev_err(pci->dev, "Host init failed: %d\n", ret);
+			dw_pcie_resume_link_lost(pci);
 			return ret;
 		}
 	}
@@ -1361,6 +1390,9 @@ bring_up:
 		msleep(DW_PCIE_RESUME_RETRY_OFF_MS);
 		goto bring_up;
 	}
+
+	if (ret)
+		dw_pcie_resume_link_lost(pci);
 
 	/*
 	 * The PM core resumes the Root Port and its children whatever happens
