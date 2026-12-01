@@ -285,7 +285,8 @@ iris_hfi_gen1_event_session_error(struct iris_inst *inst, struct hfi_msg_event_n
 			"session error for command: %x, event id:%x, session id:%x\n",
 			pkt->event_data2, pkt->event_data1,
 			pkt->shdr.session_id);
-		iris_vb2_queue_error(inst);
+		if (!inst->closing)
+			iris_vb2_queue_error(inst);
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		break;
 	}
@@ -300,7 +301,9 @@ static void iris_hfi_gen1_session_event_notify(struct iris_inst *inst, void *pac
 		iris_hfi_gen1_event_session_error(inst, pkt);
 		break;
 	case HFI_EVENT_SESSION_SEQUENCE_CHANGED:
-		iris_hfi_gen1_event_seq_changed(inst, pkt);
+		/* Nothing to reconfigure once iris_close() has started */
+		if (!inst->closing)
+			iris_hfi_gen1_event_seq_changed(inst, pkt);
 		break;
 	default:
 		break;
@@ -396,6 +399,10 @@ static void iris_hfi_gen1_session_etb_done(struct iris_inst *inst, void *packet)
 	if (pkt->packet_buffer == 0xdeadb000)
 		return;
 
+	/* iris_close() is releasing the m2m context; its stop path returns the buffer */
+	if (inst->closing)
+		return;
+
 	v4l2_m2m_for_each_src_buf_safe(m2m_ctx, m2m_buffer, n) {
 		buf = to_iris_buffer(&m2m_buffer->vb);
 		if (buf->index == pkt->input_tag) {
@@ -468,6 +475,16 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 		output_tag = com_pkt->output_tag;
 		hfi_flags = com_pkt->flags;
 		offset = com_pkt->offset;
+	}
+
+	/*
+	 * iris_close() is releasing the m2m context. Its stop path returns the
+	 * capture buffers to vb2, and the DPBs are freed with the session.
+	 */
+	if (inst->closing) {
+		dev_dbg(core->dev, "ftb done: session closing, dropped (stream %u, tag %u)\n",
+			stream_id, output_tag);
+		return;
 	}
 
 	if ((hfi_flags & HFI_BUFFERFLAG_EOS) && !filled_len) {
