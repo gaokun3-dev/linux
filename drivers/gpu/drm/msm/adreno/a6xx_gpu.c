@@ -369,6 +369,13 @@ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 
 	a6xx_set_pagetable(a6xx_gpu, ring, submit);
 
+	/*
+	 * If preemption is enabled, then set the pseudo register for the save
+	 * sequence
+	 */
+	if (gpu->nr_rings > 1)
+		a6xx_emit_set_pseudo_reg(ring, a6xx_gpu, submit->queue);
+
 	get_stats_counter(ring, REG_A6XX_RBBM_PERFCTR_CP(0),
 		rbmemptr_stats(ring, index, cpcycles_start));
 
@@ -386,6 +393,11 @@ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 
 	OUT_PKT7(ring, CP_EVENT_WRITE, 1);
 	OUT_RING(ring, CP_EVENT_WRITE_0_EVENT(PC_CCU_INVALIDATE_COLOR));
+
+	if (gpu->nr_rings > 1 && (submit->queue->flags & MSM_SUBMITQUEUE_ALLOW_PREEMPT)) {
+		OUT_PKT7(ring, CP_SET_MARKER, 1);
+		OUT_RING(ring, 0x00d); /* IB1LIST start */
+	}
 
 	/* Submit the commands */
 	for (i = 0; i < submit->nr_cmds; i++) {
@@ -416,6 +428,11 @@ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 			update_shadow_rptr(gpu, ring);
 	}
 
+	if (gpu->nr_rings > 1 && (submit->queue->flags & MSM_SUBMITQUEUE_ALLOW_PREEMPT)) {
+		OUT_PKT7(ring, CP_SET_MARKER, 1);
+		OUT_RING(ring, 0x00e); /* IB1LIST end */
+	}
+
 	get_stats_counter(ring, REG_A6XX_RBBM_PERFCTR_CP(0),
 		rbmemptr_stats(ring, index, cpcycles_end));
 	get_stats_counter(ring, REG_A6XX_CP_ALWAYS_ON_CONTEXT,
@@ -424,6 +441,8 @@ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 	/* Write the fence to the scratch register */
 	OUT_PKT4(ring, REG_A6XX_CP_SCRATCH(2), 1);
 	OUT_RING(ring, submit->seqno);
+
+	a6xx_gpu->last_seqno[ring->id] = submit->seqno;
 
 	/*
 	 * Execute a CACHE_FLUSH_TS event. This will ensure that the
@@ -438,7 +457,11 @@ static void a6xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 
 	trace_msm_gpu_submit_flush(submit, adreno_gpu->funcs->get_timestamp(gpu));
 
-	a6xx_flush(gpu, ring);
+	/* Yields only when preemption is enabled (nr_rings > 1) */
+	a6xx_flush_yield(gpu, ring);
+
+	/* Check to see if we need to start preemption */
+	a6xx_preempt_trigger(gpu);
 }
 
 void a6xx_emit_set_pseudo_reg(struct msm_ringbuffer *ring,
@@ -806,6 +829,35 @@ static void a6xx_set_ubwc_config(struct msm_gpu *gpu)
 		  qcom_ubwc_macrotile_mode(cfg));
 }
 
+/*
+ * a6xx layout: list_offset is the number of dwords of IFPC-only entries at the
+ * start of the list (none here, A690 runs without IFPC); the CP treats the rest,
+ * list_length dwords in all, as the registers to restore around preemption.
+ */
+static void a6xx_patch_pwrup_reglist(struct msm_gpu *gpu)
+{
+	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
+	const struct adreno_reglist_list *reglist = adreno_gpu->info->a6xx->pwrup_reglist;
+	struct cpu_gpu_lock *lock = a6xx_gpu->pwrup_reglist_ptr;
+	u32 *dest = (u32 *)&lock->regs[0];
+	int i;
+
+	lock->gpu_req = lock->cpu_req = lock->turn = 0;
+	lock->list_offset = 0;
+	lock->list_length = 0;
+
+	if (!reglist)
+		return;
+
+	for (i = 0; i < reglist->count; i++) {
+		*dest++ = reglist->regs[i];
+		*dest++ = gpu_read(gpu, reglist->regs[i]);
+	}
+
+	lock->list_length = 2 * reglist->count;
+}
+
 static void a7xx_patch_pwrup_reglist(struct msm_gpu *gpu)
 {
 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
@@ -893,6 +945,12 @@ static int a7xx_preempt_start(struct msm_gpu *gpu)
 
 	a6xx_emit_set_pseudo_reg(ring, a6xx_gpu, NULL);
 
+	/* a6xx submits run in protected mode (a6xx_set_pagetable() relies on it) */
+	if (!adreno_is_a7xx(adreno_gpu) && !adreno_is_a8xx(adreno_gpu)) {
+		OUT_PKT7(ring, CP_SET_PROTECTED_MODE, 1);
+		OUT_RING(ring, 1);
+	}
+
 	a6xx_flush_yield(gpu, ring);
 
 	return a6xx_idle(gpu, ring) ? 0 : -EINVAL;
@@ -900,7 +958,38 @@ static int a7xx_preempt_start(struct msm_gpu *gpu)
 
 static int a6xx_cp_init(struct msm_gpu *gpu)
 {
+	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
 	struct msm_ringbuffer *ring = gpu->rb[0];
+
+	if (gpu->nr_rings > 1) {
+		/*
+		 * Preemption: same ordinals as below, plus the operation mode
+		 * (no perfcounter save/restore across preemption) and the
+		 * register list the CP restores, guarded by its spinlock.
+		 */
+		OUT_PKT7(ring, CP_ME_INIT, 10);
+		OUT_RING(ring, BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(5) |
+			       BIT(6) | BIT(8));
+		/* Enable multiple hardware contexts */
+		OUT_RING(ring, 0x00000003);
+		/* Enable error detection */
+		OUT_RING(ring, 0x20000000);
+		/* Don't enable header dump */
+		OUT_RING(ring, 0x00000000);
+		OUT_RING(ring, 0x00000000);
+		/* No workarounds enabled */
+		OUT_RING(ring, 0x00000000);
+		/* Operation mode */
+		OUT_RING(ring, 0x00000002);
+		/* Register list with spinlock */
+		OUT_RING(ring, lower_32_bits(a6xx_gpu->pwrup_reglist_iova));
+		OUT_RING(ring, upper_32_bits(a6xx_gpu->pwrup_reglist_iova));
+		OUT_RING(ring, 0x00000000);
+
+		a6xx_flush(gpu, ring);
+		return a6xx_idle(gpu, ring) ? 0 : -EINVAL;
+	}
 
 	OUT_PKT7(ring, CP_ME_INIT, 8);
 
@@ -1433,8 +1522,12 @@ static int hw_init(struct msm_gpu *gpu)
 	}
 
 	/* Enable interrupts */
-	gpu_write(gpu, REG_A6XX_RBBM_INT_0_MASK,
-		  adreno_is_a7xx(adreno_gpu) ? A7XX_INT_MASK : A6XX_INT_MASK);
+	if (adreno_is_a7xx(adreno_gpu))
+		gpu_write(gpu, REG_A6XX_RBBM_INT_0_MASK, A7XX_INT_MASK);
+	else
+		/* CP_SW signals that a preemption has completed */
+		gpu_write(gpu, REG_A6XX_RBBM_INT_0_MASK, A6XX_INT_MASK |
+			  (gpu->nr_rings > 1 ? A6XX_RBBM_INT_0_MASK_CP_SW : 0));
 
 	ret = adreno_hw_init(gpu);
 	if (ret)
@@ -1482,6 +1575,11 @@ static int hw_init(struct msm_gpu *gpu)
 
 	if (adreno_is_a7xx(adreno_gpu) && !a6xx_gpu->pwrup_reglist_emitted) {
 		a7xx_patch_pwrup_reglist(gpu);
+		a6xx_gpu->pwrup_reglist_emitted = true;
+	} else if (!adreno_is_a7xx(adreno_gpu) && gpu->nr_rings > 1 &&
+		   !a6xx_gpu->pwrup_reglist_emitted) {
+		/* a6xx_cp_init() hands this list to the CP when preempting */
+		a6xx_patch_pwrup_reglist(gpu);
 		a6xx_gpu->pwrup_reglist_emitted = true;
 	}
 
@@ -2749,8 +2847,14 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 		return ERR_PTR(ret);
 	}
 
-	if ((enable_preemption == 1) || (enable_preemption == -1 &&
-	    (info->quirks & ADRENO_QUIRK_PREEMPTION)))
+	/*
+	 * On a6xx only parts marked with the quirk have the setup preemption
+	 * needs (keepalive register, register restore list), so the module
+	 * parameter cannot force it on elsewhere.
+	 */
+	if ((is_a7xx || (info->quirks & ADRENO_QUIRK_PREEMPTION)) &&
+	    ((enable_preemption == 1) || (enable_preemption == -1 &&
+	     (info->quirks & ADRENO_QUIRK_PREEMPTION))))
 		nr_rings = 4;
 
 	ret = adreno_gpu_init(dev, pdev, adreno_gpu, info->funcs, nr_rings);
