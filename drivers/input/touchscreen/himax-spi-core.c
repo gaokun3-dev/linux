@@ -592,6 +592,50 @@ static int hx83121a_chip_detect(struct himax_ts_data *ts)
 
 /* -------------------------------------------------------------------------- */
 /* input subsystem */
+
+/*
+ * Coordinate fuzz for ABS_MT_POSITION_X/Y.
+ *
+ * The historical hard-coded value was 8, picked so that libinput would not turn
+ * a resting finger's drift into a swipe.  input_defuzz_abs_event() discards any
+ * movement below fuzz/2 outright and damps everything below 2*fuzz, so on this
+ * 1600x2560 panel a fuzz of 8 eats every motion under ~0.4 mm and damps up to
+ * ~1.6 mm.  Android already applies its own touch slop on top of this, and this
+ * driver runs an IIR filter of its own (hx-algo.c), so the kernel-side value
+ * wants to be much smaller there.
+ *
+ * Writable at runtime (0644) so it can be A/B'd against a real finger without a
+ * reboot; the default is unchanged, so this alone is a no-op.  DT can still
+ * override it via touchscreen-fuzz-x/y, which touchscreen_parse_properties()
+ * applies after the input_set_abs_params() calls below.
+ */
+static unsigned int himax_fuzz = 8;
+static struct himax_ts_data *himax_fuzz_ts;
+
+static int himax_fuzz_set(const char *val, const struct kernel_param *kp)
+{
+	struct himax_ts_data *ts = READ_ONCE(himax_fuzz_ts);
+	int ret;
+
+	ret = param_set_uint(val, kp);
+	if (ret)
+		return ret;
+
+	if (ts && ts->input_dev) {
+		input_abs_set_fuzz(ts->input_dev, ABS_MT_POSITION_X, himax_fuzz);
+		input_abs_set_fuzz(ts->input_dev, ABS_MT_POSITION_Y, himax_fuzz);
+	}
+
+	return 0;
+}
+
+static const struct kernel_param_ops himax_fuzz_ops = {
+	.set = himax_fuzz_set,
+	.get = param_get_uint,
+};
+module_param_cb(fuzz, &himax_fuzz_ops, &himax_fuzz, 0644);
+MODULE_PARM_DESC(fuzz, "ABS_MT_POSITION_X/Y fuzz, writable at runtime (default: 8)");
+
 static int himax_input_dev_config(struct himax_ts_data *ts)
 {
 	struct input_dev *input_dev;
@@ -608,12 +652,11 @@ static int himax_input_dev_config(struct himax_ts_data *ts)
 	input_dev->phys = "input/ts";
 	input_dev->id.bustype = BUS_SPI;
 
-	/* Standard capacitive touchscreen fuzz (8) to absorb static finger deformation
-	 * during clicks, preventing libinput from treating 10px drifts as swipes. */
+	/* See the himax_fuzz comment above for why this is a knob and not an 8. */
 	input_set_abs_params(ts->input_dev, ABS_MT_POSITION_X,
-			     0, SZ_64K - 1, 8, 0);
+			     0, SZ_64K - 1, himax_fuzz, 0);
 	input_set_abs_params(ts->input_dev, ABS_MT_POSITION_Y,
-			     0, SZ_64K - 1, 8, 0);
+			     0, SZ_64K - 1, himax_fuzz, 0);
 	// TODO: derive from a model of the data around touch points
 	if (!disable_pressure) {
 		input_set_abs_params(ts->input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
@@ -632,6 +675,8 @@ static int himax_input_dev_config(struct himax_ts_data *ts)
 	ret = input_register_device(ts->input_dev);
 	if (ret)
 		return ret;
+
+	WRITE_ONCE(himax_fuzz_ts, ts);
 
 	return 0;
 }
