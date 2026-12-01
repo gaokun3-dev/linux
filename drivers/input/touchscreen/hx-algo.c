@@ -97,6 +97,7 @@ void hx_algo_init_defaults(struct hx_algo *algo)
 	algo->track_tap_speed      = 15;   /* ~1.5 mm in one frame */
 	algo->track_tap_hard       = 22;   /* ~2.3 mm */
 	algo->track_tap_fall       = 50;
+	algo->track_tap_floor      = 35;
 	algo->track_tap_snap       = true;
 	algo->track_filter_mincutoff = 1000;  /* 1 Hz at rest */
 	algo->track_filter_beta      = 30;
@@ -2208,8 +2209,12 @@ static void hx_filter_update(const struct hx_algo *algo, struct hx_track *trk)
  * of a tap's centroid as the finger lifts, and so holds a flick back until it
  * has gone that far.  Two things tell the two apart.  The lifting centroid
  * jumps while the signal collapses: under track_tap_fall percent of the touch's
- * peak only track_tap_hard releases.  And once the landing has settled a tap
- * stays put, so a single step of track_tap_speed units is the finger moving.
+ * peak only track_tap_hard releases, and in the last frames of a lift, under
+ * track_tap_floor percent, only twice that.  A flick still has most of its
+ * signal when it starts to move; a finger that pressed hard and then slides off
+ * lightly is released once it is twice track_tap_hard away, a frame later for a
+ * flick.  And once the landing has settled a tap stays put, so a single step of
+ * track_tap_speed units is the finger moving.
  */
 static bool hx_track_left_anchor(const struct hx_algo *algo,
 				 const struct hx_track *trk)
@@ -2218,10 +2223,16 @@ static bool hx_track_left_anchor(const struct hx_algo *algo,
 	s64 ay = trk->y - trk->ref_y;
 	s64 d2 = ax * ax + ay * ay;
 	s64 r = algo->track_tap_radius;
-	s64 hard = max_t(s64, algo->track_tap_hard, r);
+	/* Positions span fewer than 4096 units: cap it there, so 4 * hard^2 fits. */
+	s64 hard = min_t(s64, max_t(s64, algo->track_tap_hard, r), 4096);
 	s64 v = algo->track_tap_speed;
 
-	if (r <= 0 || d2 > hard * hard)
+	if (r <= 0)
+		return true;
+	if (algo->track_tap_floor > 0 &&
+	    (s64)trk->signal_sum * 100 < (s64)algo->track_tap_floor * trk->sig_peak)
+		return d2 > 4 * hard * hard;
+	if (d2 > hard * hard)
 		return true;
 	if (algo->track_tap_fall > 0 &&
 	    (s64)trk->signal_sum * 100 < (s64)algo->track_tap_fall * trk->sig_peak)
