@@ -17,7 +17,8 @@ struct device_node;
 /**
  * struct i2c_of_probe_ops - I2C OF component prober callbacks
  *
- * A set of callbacks to be used by i2c_of_probe_component().
+ * A set of callbacks to be used by i2c_of_probe_component() and
+ * i2c_of_probe_component_on_bus().
  *
  * All callbacks are optional. Callbacks are called only once per run, and are
  * used in the order they are defined in this structure.
@@ -26,7 +27,8 @@ struct device_node;
  * or a negative error number on failure.
  *
  * The @dev parameter passed to the callbacks is the same as @dev passed to
- * i2c_of_probe_component(). It should only be used for dev_printk() calls
+ * i2c_of_probe_component() or i2c_of_probe_component_on_bus(). It should only
+ * be used for dev_printk() calls
  * and nothing else, especially not managed device resource (devres) APIs.
  */
 struct i2c_of_probe_ops {
@@ -70,6 +72,8 @@ struct i2c_of_probe_cfg {
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
 
 int i2c_of_probe_component(struct device *dev, const struct i2c_of_probe_cfg *cfg, void *ctx);
+int i2c_of_probe_component_on_bus(struct device *dev, struct device_node *i2c_node,
+				  const struct i2c_of_probe_cfg *cfg, void *ctx);
 
 /**
  * DOC: I2C OF component prober simple helpers
