@@ -1170,8 +1170,8 @@ static const struct hi846_mode supported_modes[] = {
 			.num_of_regs = 0,
 		},
 		.crop = {
-			.left = 0x58,
-			.top = 0x148,
+			.left = 352,
+			.top = 264,
 			.width = 640 * 4,
 			.height = 480 * 4,
 		},
@@ -1196,8 +1196,8 @@ static const struct hi846_mode supported_modes[] = {
 			.regs = mode_1280x720_mipi_4lane,
 		},
 		.crop = {
-			.left = 0xb0,
-			.top = 0x238,
+			.left = 352,
+			.top = 504,
 			.width = 1280 * 2,
 			.height = 720 * 2,
 		},
@@ -1222,8 +1222,8 @@ static const struct hi846_mode supported_modes[] = {
 			.regs = mode_1632x1224_mipi_4lane,
 		},
 		.crop = {
-			.left = 0x0,
-			.top = 0x0,
+			.left = 0,
+			.top = 0,
 			.width = 1632 * 2,
 			.height = 1224 * 2,
 		},
@@ -1247,8 +1247,8 @@ static const struct hi846_mode supported_modes[] = {
 			.regs = mode_3264x1836_mipi_4lane,
 		},
 		.crop = {
-			.left = 0x46,
-			.top = 0x172,
+			.left = 0,
+			.top = 306,
 			.width = 3264,
 			.height = 1836,
 		},
@@ -1272,8 +1272,8 @@ static const struct hi846_mode supported_modes[] = {
 			.regs = mode_3264x2448_mipi_4lane,
 		},
 		.crop = {
-			.left = 0x46,
-			.top = 0x40,
+			.left = 0,
+			.top = 0,
 			.width = 3264,
 			.height = 2448,
 		},
@@ -2064,7 +2064,6 @@ static int hi846_get_selection(struct v4l2_subdev *sd,
 
 	switch (sel->target) {
 	case V4L2_SEL_TGT_CROP:
-	case V4L2_SEL_TGT_CROP_DEFAULT:
 		mutex_lock(&hi846->mutex);
 		switch (sel->which) {
 		case V4L2_SUBDEV_FORMAT_TRY:
@@ -2076,6 +2075,7 @@ static int hi846_get_selection(struct v4l2_subdev *sd,
 		}
 		mutex_unlock(&hi846->mutex);
 		return 0;
+	case V4L2_SEL_TGT_CROP_DEFAULT:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
 	case V4L2_SEL_TGT_NATIVE_SIZE:
 		sel->r.top = 0;
