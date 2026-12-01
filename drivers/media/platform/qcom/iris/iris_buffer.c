@@ -493,6 +493,26 @@ static u32 iris_dec_bitstream_buffer_size(struct iris_inst *inst)
 	return ALIGN(frame_size, PIXELS_4K);
 }
 
+/*
+ * Smallest decoder input buffer for the coded resolution set on the OUTPUT
+ * queue: half a 4:2:0 frame (a whole one for VP9) at that resolution, with
+ * 720p as the floor, and never more than the worst case above.
+ */
+u32 iris_dec_bitstream_min_size(struct iris_inst *inst)
+{
+	u32 max_size = iris_dec_bitstream_buffer_size(inst);
+	u32 num_mbs = max_t(u32, iris_get_mbpf(inst), NUM_MBS_720P);
+	u32 div_factor = inst->codec == V4L2_PIX_FMT_VP9 ? 1 : 2;
+	u32 frame_size;
+
+	if (num_mbs > NUM_MBS_4K)
+		return max_size;
+
+	frame_size = num_mbs * (16 * 16) * 3 / 2 / div_factor;
+
+	return min_t(u32, ALIGN(frame_size, PIXELS_4K), max_size);
+}
+
 static u32 iris_enc_bitstream_buffer_size(struct iris_inst *inst)
 {
 	u32 aligned_width, aligned_height, bitstream_size, yuv_size;
