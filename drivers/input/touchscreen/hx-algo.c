@@ -102,6 +102,7 @@ void hx_algo_init_defaults(struct hx_algo *algo)
 	algo->track_filter_mincutoff = 1000;  /* 1 Hz at rest */
 	algo->track_filter_beta      = 30;
 	algo->track_filter_dcutoff   = 30000;
+	algo->idle_ms                = 3000;
 }
 
 /* ======================================================================== */
