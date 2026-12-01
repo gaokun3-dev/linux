@@ -1005,6 +1005,14 @@ void hx_expand_and_resolve(struct hx_algo *algo,
 		clean = hx_expand_single_peak(algo, i, ct);
 		if (!clean)
 			hx_local_centroid(algo, i, ct);
+		/*
+		 * ct->area is measured at half the peak and so is roughly the same
+		 * for a fingertip and for a fragment of a palm (measured on the
+		 * panel: 8-20 vs 5-21 cells).  The macro-zone area at the absolute
+		 * threshold is the quantity that can tell them apart; carry it along
+		 * so the contact log can show it.
+		 */
+		ct->zone_area = algo->peaks[i].zone_area;
 
 		/*
 		 * Per-contact palm test.  ct->area counts only cells at or above
@@ -1267,6 +1275,8 @@ void hx_track_contacts(struct hx_algo *algo,
 			lg->area       = j < algo->contact_count ?
 					     algo->contacts[j].area : 0;
 			lg->signal_sum = trk->signal_sum;
+			lg->zone_area  = j < algo->contact_count ?
+					     algo->contacts[j].zone_area : 0;
 			lg->is_edge    = j < algo->contact_count &&
 					     algo->contacts[j].is_edge;
 			if (lg->is_edge)
