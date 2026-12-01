@@ -907,6 +907,8 @@
 		panel-id-gpios = <&tlmm 102 GPIO_ACTIVE_HIGH>,
 				 <&tlmm 91 GPIO_ACTIVE_HIGH>;
 
+		rotation = <90>;
+
 		vddi-supply = <&vreg_l2b>;
 		avdd-supply = <&vreg_avdd_5p5>;
 		avee-supply = <&vreg_avee_5p5>;
