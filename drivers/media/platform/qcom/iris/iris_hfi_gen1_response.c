@@ -425,14 +425,23 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	}
 
 	if ((hfi_flags & HFI_BUFFERFLAG_EOS) && !filled_len) {
-		reinit_completion(&inst->flush_completion);
+		/*
+		 * Upstream flushes the output port here, returning the DPBs to the host.
+		 * Because gen1 does not re-queue DPBs on V4L2_DEC_CMD_START, a decode
+		 * resumed after a drain without cycling streamoff (as v4l2_codec2 does
+		 * on seek) consumes input but produces no output. Match venus by keeping
+		 * the DPBs unless eos_flush is enabled.
+		 */
+		if (READ_ONCE(iris_eos_flush)) {
+			reinit_completion(&inst->flush_completion);
 
-		flush_pkt.shdr.hdr.size = sizeof(struct hfi_session_flush_pkt);
-		flush_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_FLUSH;
-		flush_pkt.shdr.session_id = inst->session_id;
-		flush_pkt.flush_type = HFI_FLUSH_OUTPUT;
-		if (!iris_hfi_queue_cmd_write(core, &flush_pkt, flush_pkt.shdr.hdr.size))
-			inst->flush_responses_pending++;
+			flush_pkt.shdr.hdr.size = sizeof(struct hfi_session_flush_pkt);
+			flush_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_FLUSH;
+			flush_pkt.shdr.session_id = inst->session_id;
+			flush_pkt.flush_type = HFI_FLUSH_OUTPUT;
+			if (!iris_hfi_queue_cmd_write(core, &flush_pkt, flush_pkt.shdr.hdr.size))
+				inst->flush_responses_pending++;
+		}
 
 		iris_inst_sub_state_change_drain_last(inst);
 	}
