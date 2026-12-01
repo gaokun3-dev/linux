@@ -343,15 +343,40 @@ void hx_detect_macro_zones(struct hx_algo *algo)
 		for (c = 0; c < HX_COLS; c++) {
 			int idx = r * HX_COLS + c;
 			struct hx_macro_zone *zone;
+			u8 weakest = 0;
+			bool full;
 
 			if (algo->visited[idx])
 				continue;
 			if (algo->frame[r][c] < algo->macro_threshold)
 				continue;
-			if (algo->zone_count >= HX_MAX_ZONES)
-				return;
 
-			zone = &algo->zones[algo->zone_count];
+			/*
+			 * Once the table is full, build into the spare slot and keep
+			 * the result only if it beats the weakest zone already held.
+			 *
+			 * The previous code returned from the function here, which
+			 * abandoned the rest of the grid: with enough small noise
+			 * zones ahead of it in scan order -- charger coupling being
+			 * the usual source -- every real contact further down the
+			 * panel was lost outright, and nothing recorded that it had
+			 * happened.  Noise blobs sit just over macro_threshold and
+			 * span a cell or two, so signal_sum separates them from a
+			 * fingertip by an order of magnitude and is a safe key.
+			 */
+			full = algo->zone_count >= HX_MAX_ZONES;
+			if (full) {
+				u8 k;
+
+				for (k = 1; k < HX_MAX_ZONES; k++)
+					if (algo->zones[k].signal_sum <
+					    algo->zones[weakest].signal_sum)
+						weakest = k;
+				zone = &algo->spare;
+			} else {
+				zone = &algo->zones[algo->zone_count];
+			}
+
 			zone->area       = 0;
 			zone->signal_sum = 0;
 			zone->min_r = r;  zone->max_r = r;
@@ -398,7 +423,11 @@ void hx_detect_macro_zones(struct hx_algo *algo)
 				}
 			}
 
-			algo->zone_count++;
+			if (!full)
+				algo->zone_count++;
+			else if (zone->signal_sum >
+				 algo->zones[weakest].signal_sum)
+				algo->zones[weakest] = *zone;
 		}
 	}
 }
