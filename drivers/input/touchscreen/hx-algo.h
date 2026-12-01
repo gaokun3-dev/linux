@@ -392,7 +392,11 @@ struct hx_algo {
 	s32  track_tap_hard;       /* radius while the signal is falling   */
 				   /* (at least track_tap_radius)          */
 	s32  track_tap_fall;       /* falling: under this % of the touch's */
-				   /* peak signal (0 = ignore the signal)  */
+				   /* peak signal (0 = off; the floor      */
+				   /* below still applies)                 */
+	s32  track_tap_floor;      /* lifting: under this % of the peak    */
+				   /* only twice track_tap_hard releases   */
+				   /* (0 = off)                            */
 	bool track_tap_snap;       /* on release, report the contact       */
 				   /* itself, not the filter behind it     */
 	s32  track_filter_mincutoff; /* One Euro cutoff at rest, mHz (0 = off) */
