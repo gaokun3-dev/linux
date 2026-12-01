@@ -367,6 +367,8 @@ struct hx_algo {
 	/* Tracking */
 	s32  track_dist2_max;      /* max squared distance for match       */
 	u8   track_lost_frames;    /* missed frames before slot release    */
+	u8   track_fw_lost_frames; /* the same while the firmware sees no  */
+				   /* finger; never more than the above    */
 	u8   debounce_base;        /* new-slot debounce count              */
 	s32  debounce_strong;      /* a new contact with at least this
 				    * signal is reported at once, unless

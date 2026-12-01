@@ -1125,6 +1125,7 @@ HX_ALGO_ATTR_S32_RW(track_filter_mincutoff);
 HX_ALGO_ATTR_S32_RW(track_filter_beta);
 HX_ALGO_ATTR_S32_RW(track_filter_dcutoff);
 HX_ALGO_ATTR_U8_RW(track_lost_frames);
+HX_ALGO_ATTR_U8_RW(track_fw_lost_frames);
 HX_ALGO_ATTR_U8_RW(debounce_base);
 HX_ALGO_ATTR_BOOL_RW(ghost_row_filter);
 HX_ALGO_ATTR_S32_RW(debounce_strong);
@@ -1259,6 +1260,7 @@ static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_zone_split.attr,
 	&dev_attr_track_dist2_max.attr,
 	&dev_attr_track_lost_frames.attr,
+	&dev_attr_track_fw_lost_frames.attr,
 	&dev_attr_debounce_base.attr,
 	&dev_attr_ghost_row_filter.attr,
 	&dev_attr_debounce_strong.attr,
