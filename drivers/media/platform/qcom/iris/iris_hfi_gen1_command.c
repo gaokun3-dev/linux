@@ -842,20 +842,41 @@ static int iris_hfi_gen1_set_resolution(struct iris_inst *inst, u32 plane)
 
 	if (!iris_drc_pending(inst) && !(inst->sub_state & IRIS_INST_SUB_FIRST_IPSC)) {
 		fs.buffer_type = HFI_BUFFER_INPUT;
-		fs.width = inst->fmt_src->fmt.pix_mp.width;
-		fs.height = inst->fmt_src->fmt.pix_mp.height;
+		if (inst->domain == ENCODER) {
+			/*
+			 * The raw frame size, not the 128x32-aligned buffer size in
+			 * fmt_src. The stride and scanlines are sent separately in
+			 * UNCOMPRESSED_PLANE_ACTUAL_INFO; with the aligned size here
+			 * the firmware treats the stride padding as picture and
+			 * scales it into the output.
+			 */
+			fs.width = inst->enc_raw_width;
+			fs.height = inst->enc_raw_height;
+		} else {
+			fs.width = inst->fmt_src->fmt.pix_mp.width;
+			fs.height = inst->fmt_src->fmt.pix_mp.height;
+		}
 
 		ret = hfi_gen1_set_property(inst, ptype, &fs, sizeof(fs));
 		if (ret)
 			return ret;
 	}
-	if (inst->domain == DECODER)
+	if (inst->domain == DECODER) {
 		fs.buffer_type = HFI_BUFFER_OUTPUT2;
-	else
+		fs.width = inst->fmt_dst->fmt.pix_mp.width;
+		fs.height = inst->fmt_dst->fmt.pix_mp.height;
+	} else {
+		/*
+		 * The requested output size kept in enc_scale (set by a CAPTURE
+		 * S_FMT or a crop, the raw size by default), not the aligned size
+		 * in fmt_dst: the firmware pads to whole macroblocks itself and
+		 * signals the cropping in the SPS. gen1 has no input crop
+		 * offsets, so a crop smaller than the raw frame is scaled.
+		 */
 		fs.buffer_type = HFI_BUFFER_OUTPUT;
-
-	fs.width = inst->fmt_dst->fmt.pix_mp.width;
-	fs.height = inst->fmt_dst->fmt.pix_mp.height;
+		fs.width = inst->enc_scale_width;
+		fs.height = inst->enc_scale_height;
+	}
 
 	return hfi_gen1_set_property(inst, ptype, &fs, sizeof(fs));
 }
