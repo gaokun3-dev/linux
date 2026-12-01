@@ -41,6 +41,8 @@ MODULE_PARM_DESC(disable_pressure, "Disable ABS_MT_TOUCH_MAJOR and ABS_MT_PRESSU
 /* TP SRAM address size and data size */
 #define HIMAX_REG_SZ					4U
 #define HIMAX_MAX_RX					60U
+/* Axis resolution in units per millimetre; see himax_input_dev_config(). */
+#define HX_RES_UNITS_PER_MM				10
 #define HIMAX_MAX_TX					40U
 #define HIMAX_HX83121A_SAFE_MODE_PASSWORD		0x9527
 /* FIXME: this is for hx83120j, ~4928 for hx83121a 40 * 60 * 2 + 128 */
@@ -667,6 +669,20 @@ static int himax_input_dev_config(struct himax_ts_data *ts)
 			     0, SZ_64K - 1, himax_fuzz, 0);
 	input_set_abs_params(ts->input_dev, ABS_MT_POSITION_Y,
 			     0, SZ_64K - 1, himax_fuzz, 0);
+
+	/*
+	 * Report the axis resolution in units per millimetre.  Leaving it at
+	 * zero -- which is what a driver that never calls this gets -- tells
+	 * userspace "unknown", and Android then has no way to reason about
+	 * contact geometry in physical units.  hx_expand_and_resolve() maps the
+	 * 60-column grid onto 2560 units and the 40-row grid onto 1600, and the
+	 * panel measures 266.0 x 166.3 mm (12.35" 16:10), so both axes come out
+	 * at 9.62 units/mm; input_absinfo::resolution is an integer, hence 10.
+	 * Both axes share the value, so touchscreen_parse_properties() swapping
+	 * the two absinfo structs below cannot get it wrong.
+	 */
+	input_abs_set_res(ts->input_dev, ABS_MT_POSITION_X, HX_RES_UNITS_PER_MM);
+	input_abs_set_res(ts->input_dev, ABS_MT_POSITION_Y, HX_RES_UNITS_PER_MM);
 	// TODO: derive from a model of the data around touch points
 	if (!disable_pressure) {
 		input_set_abs_params(ts->input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
