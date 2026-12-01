@@ -17,6 +17,9 @@
 #define DEFAULT_WIDTH 320
 #define DEFAULT_HEIGHT 240
 
+/* The widest P010 encoder input: 8192 bytes, the stride limit of its planes */
+#define IRIS_VENC_P010_MAX_WIDTH 4096U
+
 struct iris_hfi_session_ops;
 
 /*
