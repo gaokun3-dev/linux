@@ -17,6 +17,15 @@
  */
 static void iris_core_teardown(struct iris_core *core)
 {
+	/*
+	 * After a failed warm boot the core is powered off with its firmware
+	 * still loaded. Power it on again for the PAS shutdown, so that the
+	 * firmware is shut down with the video clocks and power domains
+	 * enabled, as on the other paths.
+	 */
+	if (!core->hw_powered)
+		iris_vpu_power_on(core);
+
 	iris_fw_unload(core);
 
 	if (core->hw_powered)
