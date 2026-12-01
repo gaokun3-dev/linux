@@ -114,6 +114,9 @@ struct hx_algo {
 	/* ---- Detection results ---- */
 	struct hx_macro_zone zones[HX_MAX_ZONES];
 	u8   zone_count;
+	/* Scratch slot used to build a zone once zones[] is full, so a
+	 * late-scanned contact can still displace a weaker one. */
+	struct hx_macro_zone spare;
 
 	struct hx_peak peaks[HX_MAX_PEAKS];
 	u8   peak_count;
