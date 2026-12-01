@@ -955,8 +955,13 @@ void dpm_resume_noirq(pm_message_t state)
 {
 	dpm_noirq_resume_devices(state);
 
-	resume_device_irqs();
+	/*
+	 * Disarm first: a dedicated wake IRQ that is still asserted would
+	 * fire again as soon as resume_device_irqs() enables it, and keep
+	 * firing until the disarm disables it.
+	 */
 	device_wakeup_disarm_wake_irqs();
+	resume_device_irqs();
 }
 
 static void async_resume_early(void *data, async_cookie_t cookie);
