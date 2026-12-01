@@ -1292,7 +1292,9 @@
 };
 
 &usb_0_dwc3 {
-	dr_mode = "host";
+	/* Port 0 is dual-role; port 1 (a800000) hosts boot storage and stays host-only. */
+	dr_mode = "otg";
+	usb-role-switch;
 };
 
 &usb_0_dwc3_hs {
