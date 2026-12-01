@@ -167,6 +167,10 @@ struct hx_macro_zone {
  * Free-running; reset by writing anything to the sysfs stats attribute.
  */
 struct hx_stats {
+	u32 frames_read_err;    /* event stack reads that failed           */
+	u32 frames_bad;         /* frames dropped: bad checksum or empty   */
+	u32 fw_resets;          /* frames flagging a firmware reset        */
+	u32 recoveries;         /* re-inits after bad frames or reads      */
 	u32 frames;             /* frames processed                        */
 	u32 frames_reported;    /* frames with at least one stable contact */
 	u32 zones;              /* macro-zones found                       */
