@@ -126,6 +126,29 @@ int iris_vpu_boot_firmware(struct iris_core *core)
 	return 0;
 }
 
+/*
+ * The firmware's reset handler waits for CTRL_INIT before it reads the UC
+ * region and queue table registers, and then reports in CTRL_STATUS. Nothing
+ * else clears the two, so clear them before the firmware is released on a
+ * cold boot. A value left from an earlier firmware instance could otherwise
+ * start the new one before the host has programmed those registers, or be
+ * taken for its answer.
+ */
+void iris_vpu_clear_boot_handshake(struct iris_core *core)
+{
+	u32 ctrl_init, ctrl_status;
+
+	ctrl_init = readl(core->reg_base + CTRL_INIT);
+	ctrl_status = readl(core->reg_base + CTRL_STATUS);
+	if (!ctrl_init && !ctrl_status)
+		return;
+
+	dev_warn(core->dev, "stale boot handshake cleared: ctrl_init %#x ctrl_status %#x\n",
+		 ctrl_init, ctrl_status);
+	writel(0, core->reg_base + CTRL_INIT);
+	writel(0, core->reg_base + CTRL_STATUS);
+}
+
 void iris_vpu_raise_interrupt(struct iris_core *core)
 {
 	writel(1 << CPU_IC_SOFTINT_H2A_SHFT, core->reg_base + CPU_IC_SOFTINT);
