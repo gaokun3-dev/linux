@@ -150,7 +150,9 @@ void a6xx_preempt_hw_init(struct msm_gpu *gpu)
 		record_ptr->rptr_addr = shadowptr(a6xx_gpu, gpu->rb[i]);
 		record_ptr->rbase = gpu->rb[i]->iova;
 		record_ptr->counter = 0;
-		record_ptr->bv_rptr_addr = rbmemptr(gpu->rb[i], bv_rptr);
+		/* a6xx has no BV pipe; its record ends at counter */
+		if (adreno_gpu->info->family >= ADRENO_7XX_GEN1)
+			record_ptr->bv_rptr_addr = rbmemptr(gpu->rb[i], bv_rptr);
 	}
 
 	/* Write a 0 to signal that we aren't switching pagetables */
