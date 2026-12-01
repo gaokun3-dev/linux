@@ -189,6 +189,16 @@ static int himax_unprepare(struct drm_panel *panel)
 	scoped_guard(mutex, &ctx->cabc_lock)
 		ctx->powered = false;
 
+	/*
+	 * Undo the backlight_enable() of prepare. With the backlight blanked,
+	 * update_status() releases bl_supply. Userspace keeps the brightness
+	 * when the display turns off, so it would otherwise stay enabled until
+	 * the next system suspend.
+	 */
+	ret = backlight_disable(ctx->backlight);
+	if (ret)
+		dev_err(dev, "failed to disable backlight: %d\n", ret);
+
 	ret = himax_off(&dsi_ctx);
 	if (ret < 0)
 		dev_err(dev, "panel failed to off: %d\n", ret);
