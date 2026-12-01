@@ -163,6 +163,9 @@ static enum platform_inst_fw_cap_type iris_get_cap_id(u32 id)
 		return SLICE_MAX_BYTES;
 	case V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_MB:
 		return SLICE_MAX_MB;
+	case V4L2_CID_COLORIMETRY_HDR10_CLL_INFO:
+	case V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY:
+		return HDR10_STATIC_INFO;
 	default:
 		return INST_FW_CAP_MAX;
 	}
@@ -314,6 +317,7 @@ static u32 iris_get_v4l2_id(enum platform_inst_fw_cap_type cap_id)
 		return V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_BYTES;
 	case SLICE_MAX_MB:
 		return V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_MB;
+	/* HDR10_STATIC_INFO: two compound controls, see iris_ctrls_init_hdr10() */
 	default:
 		return 0;
 	}
@@ -338,7 +342,17 @@ static int iris_op_s_ctrl(struct v4l2_ctrl *ctrl)
 
 	cap[cap_id].flags |= CAP_FLAG_CLIENT_SET;
 
-	inst->fw_caps[cap_id].value = ctrl->val;
+	switch (ctrl->id) {
+	case V4L2_CID_COLORIMETRY_HDR10_CLL_INFO:
+		inst->hdr10_cll = *ctrl->p_new.p_hdr10_cll;
+		break;
+	case V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY:
+		inst->hdr10_mastering = *ctrl->p_new.p_hdr10_mastering;
+		break;
+	default:
+		inst->fw_caps[cap_id].value = ctrl->val;
+		break;
+	}
 
 	if (vb2_is_streaming(q)) {
 		if (cap[cap_id].set)
@@ -351,6 +365,39 @@ static int iris_op_s_ctrl(struct v4l2_ctrl *ctrl)
 static const struct v4l2_ctrl_ops iris_ctrl_ops = {
 	.s_ctrl = iris_op_s_ctrl,
 };
+
+/*
+ * The HDR10 static metadata the encoder writes into HEVC Main 10 streams with
+ * the SMPTE ST 2084 transfer. The default mastering display is the common
+ * DCI-P3 D65 one of 1000 cd/m2 peak and 0.005 cd/m2 black, with the primaries
+ * in the order V4L2 and the SEI use (green, blue, red); the default content
+ * light levels are 0, which means unknown.
+ */
+static void iris_ctrls_init_hdr10(struct iris_inst *inst)
+{
+	static const struct v4l2_ctrl_hdr10_mastering_display mastering = {
+		.display_primaries_x = { 13250, 7500, 34000 },
+		.display_primaries_y = { 34500, 3000, 16000 },
+		.white_point_x = 15635,
+		.white_point_y = 16450,
+		.max_display_mastering_luminance = 10000000,
+		.min_display_mastering_luminance = 50,
+	};
+
+	memset(&inst->hdr10_cll, 0, sizeof(inst->hdr10_cll));
+	inst->hdr10_mastering = mastering;
+
+	v4l2_ctrl_new_std_compound(&inst->ctrl_handler, &iris_ctrl_ops,
+				   V4L2_CID_COLORIMETRY_HDR10_CLL_INFO,
+				   v4l2_ctrl_ptr_create(NULL),
+				   v4l2_ctrl_ptr_create(NULL),
+				   v4l2_ctrl_ptr_create(NULL));
+	v4l2_ctrl_new_std_compound(&inst->ctrl_handler, &iris_ctrl_ops,
+				   V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY,
+				   v4l2_ctrl_ptr_create((void *)&mastering),
+				   v4l2_ctrl_ptr_create(NULL),
+				   v4l2_ctrl_ptr_create(NULL));
+}
 
 int iris_ctrls_init(struct iris_inst *inst)
 {
@@ -369,7 +416,8 @@ int iris_ctrls_init(struct iris_inst *inst)
 	 * V4L2_CID_MIN_BUFFERS_FOR_OUTPUT for encoder
 	 */
 
-	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, num_ctrls + 1);
+	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, num_ctrls + 1 +
+				     (cap[HDR10_STATIC_INFO].cap_id ? 2 : 0));
 	if (ret)
 		return ret;
 
@@ -416,6 +464,9 @@ int iris_ctrls_init(struct iris_inst *inst)
 		v4l2_ctrl_new_std(&inst->ctrl_handler, NULL,
 				  V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 32, 1, 4);
 	}
+
+	if (cap[HDR10_STATIC_INFO].cap_id)
+		iris_ctrls_init_hdr10(inst);
 
 	ret = inst->ctrl_handler.error;
 	if (ret)
@@ -1710,6 +1761,43 @@ int iris_set_slice_count(struct iris_inst *inst, enum platform_inst_fw_cap_type 
 					     iris_get_port_info(inst, cap_id),
 					     HFI_PAYLOAD_U32,
 					     &hfi_value, sizeof(u32));
+}
+
+/*
+ * HDR10 static metadata only applies to PQ content, so send it for HEVC
+ * Main 10 with the SMPTE ST 2084 transfer set on the raw format, and leave
+ * HLG and SDR 10-bit streams without it.
+ */
+int iris_set_hdr10_static_info_gen1(struct iris_inst *inst,
+				    enum platform_inst_fw_cap_type cap_id)
+{
+	const struct v4l2_ctrl_hdr10_mastering_display *md = &inst->hdr10_mastering;
+	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
+	struct hfi_hdr10_pq_sei hdr10;
+	unsigned int i;
+
+	if (inst->codec != V4L2_PIX_FMT_HEVC ||
+	    inst->fw_caps[PROFILE_HEVC].value != V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10 ||
+	    inst->fmt_src->fmt.pix_mp.xfer_func != V4L2_XFER_FUNC_SMPTE2084)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(md->display_primaries_x); i++) {
+		hdr10.mastering.display_primaries_x[i] = md->display_primaries_x[i];
+		hdr10.mastering.display_primaries_y[i] = md->display_primaries_y[i];
+	}
+	hdr10.mastering.white_point_x = md->white_point_x;
+	hdr10.mastering.white_point_y = md->white_point_y;
+	hdr10.mastering.max_display_mastering_luminance = md->max_display_mastering_luminance;
+	hdr10.mastering.min_display_mastering_luminance = md->min_display_mastering_luminance;
+	hdr10.cll.max_content_light = inst->hdr10_cll.max_content_light_level;
+	hdr10.cll.max_pic_average_light = inst->hdr10_cll.max_pic_average_light_level;
+
+	return hfi_ops->session_set_property(inst, hfi_id,
+					     HFI_HOST_FLAGS_NONE,
+					     iris_get_port_info(inst, cap_id),
+					     HFI_PAYLOAD_STRUCTURE,
+					     &hdr10, sizeof(hdr10));
 }
 
 int iris_set_properties(struct iris_inst *inst, u32 plane)
