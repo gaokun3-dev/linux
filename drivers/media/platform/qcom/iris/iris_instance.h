@@ -82,6 +82,8 @@ extern bool iris_eos_flush;
  * @enc_scale_height: scale height for encoder instance
  * @hfi_layer_type: hierarchical coding layer type
  * @hfi_layer_count: hierarchical coding layer count
+ * @hdr10_cll: HDR10 content light level for the encoder
+ * @hdr10_mastering: HDR10 mastering display for the encoder
  */
 
 struct iris_inst {
@@ -135,6 +137,8 @@ struct iris_inst {
 	u32				enc_scale_height;
 	u32				hfi_layer_type;
 	u32				hfi_layer_count;
+	struct v4l2_ctrl_hdr10_cll_info	hdr10_cll;
+	struct v4l2_ctrl_hdr10_mastering_display hdr10_mastering;
 };
 
 #endif

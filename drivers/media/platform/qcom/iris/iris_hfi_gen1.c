@@ -385,6 +385,13 @@ static const struct platform_inst_fw_cap inst_fw_cap_sm8250_enc[] = {
 		.flags = CAP_FLAG_INPUT_PORT | CAP_FLAG_DYNAMIC_ALLOWED,
 		.set = iris_set_req_sync_frame,
 	},
+	{
+		/* V4L2_CID_COLORIMETRY_HDR10_CLL_INFO and _MASTERING_DISPLAY */
+		.cap_id = HDR10_STATIC_INFO,
+		.hfi_id = HFI_PROPERTY_PARAM_VENC_HDR10_PQ_SEI,
+		.flags = CAP_FLAG_OUTPUT_PORT,
+		.set = iris_set_hdr10_static_info_gen1,
+	},
 };
 
 static const u32 sm8250_vdec_input_config_param_default[] = {
