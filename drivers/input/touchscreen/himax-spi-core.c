@@ -1100,6 +1100,7 @@ HX_ALGO_ATTR_S16_RW(edge_push_q8);
 HX_ALGO_ATTR_S16_RW(edge_blend_q8);
 /* Tracking */
 HX_ALGO_ATTR_S32_RW(track_dist2_max);
+HX_ALGO_ATTR_S32_RW(track_tap_radius);
 HX_ALGO_ATTR_U8_RW(track_lost_frames);
 HX_ALGO_ATTR_U8_RW(debounce_base);
 HX_ALGO_ATTR_BOOL_RW(track_smoothing);
@@ -1222,6 +1223,7 @@ static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_track_active_guard.attr,
 	&dev_attr_track_start_debounce.attr,
 	&dev_attr_track_jump_dist2.attr,
+	&dev_attr_track_tap_radius.attr,
 	&dev_attr_stats.attr,
 	&dev_attr_contacts_log.attr,
 	NULL,
@@ -1337,6 +1339,7 @@ static int hx83121a_gaokun_read_event_stack(struct himax_ts_data *ts)
 
 static void himax_report_tracked_state(struct himax_ts_data *ts, bool report_on)
 {
+	s32 x, y;
 	int i;
 
 	if (!ts->algo || !ts->input_dev)
@@ -1353,8 +1356,8 @@ static void himax_report_tracked_state(struct himax_ts_data *ts, bool report_on)
 		if (!on)
 			continue;
 
-		touchscreen_report_pos(ts->input_dev, &ts->props,
-				       ts->algo->tracks[i].x, ts->algo->tracks[i].y, true);
+		hx_track_report_pos(ts->algo, &ts->algo->tracks[i], &x, &y);
+		touchscreen_report_pos(ts->input_dev, &ts->props, x, y, true);
 		if (!disable_pressure) {
 			if (ts->algo->pressure_enabled) {
 				input_report_abs(ts->input_dev, ABS_MT_TOUCH_MAJOR,
