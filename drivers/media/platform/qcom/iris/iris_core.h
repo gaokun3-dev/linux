@@ -9,6 +9,7 @@
 #include <linux/types.h>
 #include <linux/dma-mapping.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_qos.h>
 #include <media/v4l2-device.h>
 
 #include "iris_hfi_common.h"
@@ -126,6 +127,8 @@ struct iris_core {
 	struct completion			core_init_done;
 	u32					intr_status;
 	bool					hw_powered;
+	struct pm_qos_request			cpu_latency_req;
+	s32					cpu_latency_us;
 	struct delayed_work			sys_error_handler;
 	struct list_head			instances;
 	/* encoder and decoder have overlapping caps, so two different arrays are required */

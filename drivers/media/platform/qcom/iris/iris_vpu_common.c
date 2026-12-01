@@ -232,6 +232,15 @@ void iris_vpu_power_off_hw(struct iris_core *core)
 	iris_disable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN]);
 }
 
+static void iris_vpu_set_cpu_latency(struct iris_core *core, bool powered)
+{
+	if (!cpu_latency_qos_request_active(&core->cpu_latency_req))
+		return;
+
+	cpu_latency_qos_update_request(&core->cpu_latency_req,
+				       powered ? core->cpu_latency_us : PM_QOS_DEFAULT_VALUE);
+}
+
 void iris_vpu_power_off(struct iris_core *core)
 {
 	core->hw_powered = false;
@@ -239,6 +248,7 @@ void iris_vpu_power_off(struct iris_core *core)
 	core->iris_platform_data->vpu_ops->power_off_hw(core);
 	core->iris_platform_data->vpu_ops->power_off_controller(core);
 	iris_unset_icc_bw(core);
+	iris_vpu_set_cpu_latency(core, false);
 
 	if (!iris_vpu_watchdog(core, core->intr_status))
 		disable_irq_nosync(core->irq);
@@ -501,6 +511,8 @@ int iris_vpu_power_on(struct iris_core *core)
 	u32 freq;
 	int ret;
 
+	iris_vpu_set_cpu_latency(core, true);
+
 	ret = iris_set_icc_bw(core, INT_MAX);
 	if (ret)
 		goto err;
@@ -532,6 +544,7 @@ err_power_off_ctrl:
 err_unvote_icc:
 	iris_unset_icc_bw(core);
 err:
+	iris_vpu_set_cpu_latency(core, false);
 	dev_err(core->dev, "power on failed\n");
 
 	return ret;
