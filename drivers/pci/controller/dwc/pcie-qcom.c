@@ -1736,6 +1736,7 @@ static const struct qcom_pcie_cfg cfg_sc8280xp = {
 	.no_l0s = true,
 	.l2_mem_vote = true,
 	.async_pm = true,
+	.override_no_snoop = true,
 };
 
 static const struct qcom_pcie_cfg cfg_x1e80100 = {
