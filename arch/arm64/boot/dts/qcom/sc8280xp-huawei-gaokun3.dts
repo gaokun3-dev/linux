@@ -1663,6 +1663,12 @@
 	};
 
 	ts0_default: ts0-default-state {
+		mode-pins {
+			pins = "gpio174";
+			function = "gpio";
+			output-low;
+		};
+
 		int-n-pins {
 			pins = "gpio175";
 			function = "gpio";
