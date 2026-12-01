@@ -1137,6 +1137,7 @@ HX_ALGO_ATTR_S32_RW(track_tap_radius);
 HX_ALGO_ATTR_S32_RW(track_tap_speed);
 HX_ALGO_ATTR_S32_RW(track_tap_hard);
 HX_ALGO_ATTR_S32_RW(track_tap_fall);
+HX_ALGO_ATTR_S32_RW(track_tap_floor);
 HX_ALGO_ATTR_BOOL_RW(track_tap_snap);
 HX_ALGO_ATTR_S32_RW(track_filter_mincutoff);
 HX_ALGO_ATTR_S32_RW(track_filter_beta);
@@ -1295,6 +1296,7 @@ static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_track_tap_speed.attr,
 	&dev_attr_track_tap_hard.attr,
 	&dev_attr_track_tap_fall.attr,
+	&dev_attr_track_tap_floor.attr,
 	&dev_attr_track_tap_snap.attr,
 	&dev_attr_track_filter_mincutoff.attr,
 	&dev_attr_track_filter_beta.attr,
