@@ -20,6 +20,7 @@
 #include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
+#include <drm/drm_of.h>
 #include <drm/drm_panel.h>
 
 #include <video/mipi_display.h>
@@ -38,6 +39,7 @@ struct himax {
 	struct regulator *bl_supply;
 	struct backlight_device *backlight;
 	bool backlight_enabled;
+	enum drm_panel_orientation orientation;
 };
 
 struct panel_desc {
@@ -188,10 +190,18 @@ static int himax_get_modes(struct drm_panel *panel,
 	return num_modes;
 }
 
+static enum drm_panel_orientation himax_get_orientation(struct drm_panel *panel)
+{
+	struct himax *ctx = to_himax(panel);
+
+	return ctx->orientation;
+}
+
 static const struct drm_panel_funcs himax_panel_funcs = {
 	.prepare = himax_prepare,
 	.unprepare = himax_unprepare,
 	.get_modes = himax_get_modes,
+	.get_orientation = himax_get_orientation,
 };
 
 static int himax_bl_update_status(struct backlight_device *bl)
@@ -745,6 +755,10 @@ static int himax_probe(struct mipi_dsi_device *dsi)
 
 	ctx->dsi[0] = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
+
+	ret = drm_of_get_panel_orientation(dev->of_node, &ctx->orientation);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "Failed to get orientation\n");
 
 	ctx->panel.prepare_prev_first = true;
 
