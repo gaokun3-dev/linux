@@ -9309,7 +9309,6 @@ ath11k_mac_op_reconfig_complete(struct ieee80211_hw *hw,
 			 */
 			if (recovery_count == ab->num_radios) {
 				ab->is_reset = false;
-				atomic_set(&ab->fail_cont_count, 0);
 				/*
 				 * Stay awake a little longer: WoW on firmware
 				 * that has only just restarted crashes it again,
