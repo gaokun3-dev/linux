@@ -960,6 +960,20 @@ int xhci_suspend(struct xhci_hcd *xhci, bool do_wakeup)
 	if (!hcd->state)
 		return 0;
 
+	/*
+	 * Nothing suspends the root hubs of a dead host, so hcd->state never
+	 * gets to HC_STATE_SUSPENDED, and failing here would abort every system
+	 * suspend until the next reboot. xhci_hc_died() callers left it halted
+	 * or gone, so there is nothing to save. Only make sure no root hub
+	 * timer reads the ports once the parent has turned the clocks off.
+	 */
+	if (xhci->xhc_state & XHCI_STATE_DYING) {
+		timer_delete_sync(&hcd->rh_timer);
+		if (xhci->shared_hcd)
+			timer_delete_sync(&xhci->shared_hcd->rh_timer);
+		return 0;
+	}
+
 	if (hcd->state != HC_STATE_SUSPENDED ||
 	    (xhci->shared_hcd && xhci->shared_hcd->state != HC_STATE_SUSPENDED))
 		return -EINVAL;
@@ -1087,6 +1101,13 @@ int xhci_resume(struct xhci_hcd *xhci, bool power_lost, bool is_auto_resume)
 	bool			reset_registers = false;
 
 	if (!hcd->state)
+		return 0;
+
+	/*
+	 * xhci_suspend() saved nothing for a dead host, and the reset path below
+	 * would clear XHCI_STATE_DYING and start it again under a dead hcd.
+	 */
+	if (xhci->xhc_state & XHCI_STATE_DYING)
 		return 0;
 
 	/* Wait a bit if either of the roothubs need to settle from the
