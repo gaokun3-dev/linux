@@ -3,6 +3,7 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/moduleparam.h>
 #include <linux/pm_runtime.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
@@ -22,6 +23,19 @@
 #define IRIS_BUS_NAME "platform:iris_icc"
 #define STEP_WIDTH 1
 #define STEP_HEIGHT 1
+
+/*
+ * gaokun3: fail decoder CAPTURE G_FMT with -EINVAL until the first
+ * SOURCE_CHANGE event, as venus does (venus/vdec.c vdec_check_src_change()).
+ * Android's v4l2_codec2 was brought up against venus on this machine; with the
+ * switch on it takes exactly the path it took with venus. Writable at runtime
+ * (/sys/module/qcom_iris/parameters/venus_compat_gfmt) so the upstream iris
+ * behaviour can be A/B-tested without a rebuild; it is read on every G_FMT.
+ */
+static bool venus_compat_gfmt = true;
+module_param(venus_compat_gfmt, bool, 0644);
+MODULE_PARM_DESC(venus_compat_gfmt,
+		 "Decoder CAPTURE G_FMT fails until the first source change, like venus (default: true)");
 
 static void iris_v4l2_fh_init(struct iris_inst *inst, struct file *filp)
 {
@@ -382,6 +396,11 @@ static int iris_g_fmt_vid_mplane(struct file *filp, void *fh, struct v4l2_format
 	mutex_lock(&inst->lock);
 	if (V4L2_TYPE_IS_OUTPUT(f->type))
 		*f = *inst->fmt_src;
+	else if (V4L2_TYPE_IS_CAPTURE(f->type) && inst->domain == DECODER &&
+		 READ_ONCE(venus_compat_gfmt) &&
+		 inst->src_change_subscribed && !inst->seq_event_seen)
+		/* See venus_compat_gfmt above. */
+		ret = -EINVAL;
 	else if (V4L2_TYPE_IS_CAPTURE(f->type))
 		*f = *inst->fmt_dst;
 	else
