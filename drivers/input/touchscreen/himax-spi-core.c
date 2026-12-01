@@ -25,6 +25,7 @@ static bool disable_pressure = true;
 module_param(disable_pressure, bool, 0444);
 MODULE_PARM_DESC(disable_pressure, "Disable ABS_MT_TOUCH_MAJOR and ABS_MT_PRESSURE axes (default: true)");
 #include <linux/spi/spi.h>
+#include <linux/unaligned.h>
 #include <linux/math.h>
 #include <linux/math64.h>
 #include <linux/workqueue.h>
@@ -725,6 +726,10 @@ static void himax_release_all_touches(struct himax_ts_data *ts)
 		ts->algo->touch_start_frames = 0;
 		ts->algo->touch_active = false;
 		ts->algo->iir_initialized = false;
+		/* The adaptive baseline recovers quickly from here. */
+		ts->algo->base_prev_finger = false;
+		ts->algo->base_had_freeze = false;
+		memset(ts->algo->base_hold, 0, sizeof(ts->algo->base_hold));
 		hx_hand_reset(ts->algo);
 	}
 
@@ -1065,7 +1070,11 @@ static ssize_t _name##_store(struct device *dev,			\
 static DEVICE_ATTR_RW(_name)
 
 /* Preprocessing */
+HX_ALGO_ATTR_U8_MAX_RW(baseline_mode, 2);
+HX_ALGO_ATTR_BOOL_RW(baseline_fw_finger);
+HX_ALGO_ATTR_S16_RW(baseline_gate);
 HX_ALGO_ATTR_BOOL_RW(cmf_enabled);
+HX_ALGO_ATTR_U8_MAX_RW(cmf_mode, 3);
 HX_ALGO_ATTR_S16_RW(cmf_exclusion);
 HX_ALGO_ATTR_S16_RW(cmf_max_correction);
 HX_ALGO_ATTR_BOOL_RW(iir_enabled);
@@ -1076,6 +1085,10 @@ HX_ALGO_ATTR_S16_RW(iir_gate_floor);
 HX_ALGO_ATTR_U8_RW(iir_gate_ratio_q8);
 /* Detection */
 HX_ALGO_ATTR_S16_RW(macro_threshold);
+HX_ALGO_ATTR_S16_RW(peak_edge_threshold);
+HX_ALGO_ATTR_S16_RW(peak_drift_limit);
+HX_ALGO_ATTR_U8_MAX_RW(peak_merge_radius, 5);
+HX_ALGO_ATTR_U8_RW(min_area);
 HX_ALGO_ATTR_S16_RW(peak_threshold);
 HX_ALGO_ATTR_U16_RW(iso_nbr_ratio_q8);
 HX_ALGO_ATTR_U8_RW(edge_min_area);
@@ -1098,6 +1111,9 @@ HX_ALGO_ATTR_BOOL_RW(edge_comp_enabled);
 HX_ALGO_ATTR_S16_RW(edge_boost_pct);
 HX_ALGO_ATTR_S16_RW(edge_push_q8);
 HX_ALGO_ATTR_S16_RW(edge_blend_q8);
+HX_ALGO_ATTR_U8_MAX_RW(edge_comp_mode, 1);
+HX_ALGO_ATTR_U8_MAX_RW(edge_peak_mode, 1);
+HX_ALGO_ATTR_BOOL_RW(zone_split);
 /* Tracking */
 HX_ALGO_ATTR_S32_RW(track_dist2_max);
 HX_ALGO_ATTR_S32_RW(track_tap_radius);
@@ -1106,6 +1122,9 @@ HX_ALGO_ATTR_S32_RW(track_filter_beta);
 HX_ALGO_ATTR_S32_RW(track_filter_dcutoff);
 HX_ALGO_ATTR_U8_RW(track_lost_frames);
 HX_ALGO_ATTR_U8_RW(debounce_base);
+HX_ALGO_ATTR_BOOL_RW(ghost_row_filter);
+HX_ALGO_ATTR_S32_RW(debounce_strong);
+HX_ALGO_ATTR_S32_RW(track_min_signal);
 HX_ALGO_ATTR_BOOL_RW(track_smoothing);
 HX_ALGO_ATTR_BOOL_RW(track_active_guard);
 HX_ALGO_ATTR_U8_RW(track_start_debounce);
@@ -1138,6 +1157,10 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 	n += sysfs_emit_at(buf, n, "rej_isolated      %u\n", st->rej_isolated);
 	n += sysfs_emit_at(buf, n, "rej_minarea       %u\n", st->rej_minarea);
 	n += sysfs_emit_at(buf, n, "rej_edgeweak      %u\n", st->rej_edgeweak);
+	n += sysfs_emit_at(buf, n, "rej_merged        %u\n", st->rej_merged);
+	n += sysfs_emit_at(buf, n, "rej_row_ghost     %u\n", st->rej_row_ghost);
+	n += sysfs_emit_at(buf, n, "rej_weak_start    %u\n", st->rej_weak_start);
+	n += sysfs_emit_at(buf, n, "fw_finger_frames  %u\n", st->fw_finger_frames);
 	n += sysfs_emit_at(buf, n, "contacts          %u\n", st->contacts);
 	n += sysfs_emit_at(buf, n, "rej_contact_area  %u\n", st->rej_contact_area);
 	n += sysfs_emit_at(buf, n, "tracks_new        %u\n", st->tracks_new);
@@ -1190,7 +1213,11 @@ static ssize_t contacts_log_show(struct device *dev,
 static DEVICE_ATTR_RO(contacts_log);
 
 static struct attribute *hx_algo_attrs[] = {
+	&dev_attr_baseline_mode.attr,
+	&dev_attr_baseline_fw_finger.attr,
+	&dev_attr_baseline_gate.attr,
 	&dev_attr_cmf_enabled.attr,
+	&dev_attr_cmf_mode.attr,
 	&dev_attr_cmf_exclusion.attr,
 	&dev_attr_cmf_max_correction.attr,
 	&dev_attr_iir_enabled.attr,
@@ -1200,6 +1227,10 @@ static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_iir_gate_floor.attr,
 	&dev_attr_iir_gate_ratio_q8.attr,
 	&dev_attr_macro_threshold.attr,
+	&dev_attr_peak_edge_threshold.attr,
+	&dev_attr_peak_drift_limit.attr,
+	&dev_attr_peak_merge_radius.attr,
+	&dev_attr_min_area.attr,
 	&dev_attr_peak_threshold.attr,
 	&dev_attr_iso_nbr_ratio_q8.attr,
 	&dev_attr_edge_min_area.attr,
@@ -1219,9 +1250,15 @@ static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_edge_boost_pct.attr,
 	&dev_attr_edge_push_q8.attr,
 	&dev_attr_edge_blend_q8.attr,
+	&dev_attr_edge_comp_mode.attr,
+	&dev_attr_edge_peak_mode.attr,
+	&dev_attr_zone_split.attr,
 	&dev_attr_track_dist2_max.attr,
 	&dev_attr_track_lost_frames.attr,
 	&dev_attr_debounce_base.attr,
+	&dev_attr_ghost_row_filter.attr,
+	&dev_attr_debounce_strong.attr,
+	&dev_attr_track_min_signal.attr,
 	&dev_attr_track_smoothing.attr,
 	&dev_attr_track_active_guard.attr,
 	&dev_attr_track_start_debounce.attr,
@@ -1415,6 +1452,22 @@ static irqreturn_t himax_ts_thread(int irq, void *data)
 	}
 
 	// dump_frame((void *)ptr - OFST, true);
+
+	/*
+	 * The firmware's own touch report follows the grid: in the 128 words
+	 * after it, words 54 and 55 (the EGoTouchRev service's touchX/touchY)
+	 * read 0xff in their low bytes while it sees no finger.  The adaptive
+	 * baseline can use that (baseline_fw_finger).
+	 */
+	{
+		const u8 *fw = ts->event_buf + OFST + HX_PIXELS * 2;
+
+		algo->fw_finger =
+			(get_unaligned_le16(fw + 54 * 2) & 0xff) != 0xff ||
+			(get_unaligned_le16(fw + 55 * 2) & 0xff) != 0xff;
+		if (algo->fw_finger)
+			algo->stats.fw_finger_frames++;
+	}
 
 	hx_preprocess_frame(algo, ptr);
 	/* dump_frame(algo); */
@@ -1644,6 +1697,11 @@ static int himax_mcu_check_crc(struct himax_ts_data *ts, u32 start_addr,
 }
 
 /* -------------------------------------------------------------------------- */
+static void himax_algo_free(void *algo)
+{
+	kvfree(algo);
+}
+
 static int himax_spi_probe(struct spi_device *spi)
 {
 	int ret;
@@ -1685,9 +1743,13 @@ static int himax_spi_probe(struct spi_device *spi)
 	if (!ts->event_buf)
 		return -ENOMEM;
 
-	ts->algo = devm_kzalloc(ts->dev, sizeof(*ts->algo), GFP_KERNEL);
+	/* ~95 KB: too large to ask kmalloc for in one piece. */
+	ts->algo = kvzalloc(sizeof(*ts->algo), GFP_KERNEL);
 	if (!ts->algo)
 		return -ENOMEM;
+	ret = devm_add_action_or_reset(ts->dev, himax_algo_free, ts->algo);
+	if (ret)
+		return ret;
 	hx_algo_init_defaults(ts->algo);
 	/*
 	 * With the TOUCH_MAJOR/PRESSURE axes registered, reporting the constants
