@@ -88,11 +88,35 @@ static const u32 iris_venc_formats_cap[] = {
 static const u32 iris_venc_formats_out[] = {
 	V4L2_PIX_FMT_NV12,
 	V4L2_PIX_FMT_QC08C,
+	V4L2_PIX_FMT_P010,
 };
 
 static const u32 iris_venc_formats_noubwc_out[] = {
 	V4L2_PIX_FMT_NV12,
+	V4L2_PIX_FMT_P010,
 };
+
+static bool iris_venc_is_gen1(struct iris_inst *inst)
+{
+	return inst->core->iris_firmware_data == &iris_hfi_gen1_data;
+}
+
+/*
+ * P010 input is offered for HEVC (Main 10 is the only 10-bit profile) on HFI
+ * gen1 cores with four VPP pipes (SM8250, SC8280XP). The gen1 firmware can
+ * refuse 10-bit encoding on smaller cores at the first frame, and gen2 has no
+ * 10-bit input format setup. The list depends on the coded format, which the
+ * stateful encoder interface has the client set on CAPTURE first.
+ */
+static bool iris_venc_input_fmt_allowed(struct iris_inst *inst, u32 pixfmt, u32 codec)
+{
+	if (pixfmt != V4L2_PIX_FMT_P010)
+		return true;
+
+	return iris_venc_is_gen1(inst) &&
+	       inst->core->iris_platform_data->num_vpp_pipe == 4 &&
+	       codec == V4L2_PIX_FMT_HEVC;
+}
 
 static bool check_format(struct iris_inst *inst, u32 pixfmt, u32 type)
 {
@@ -102,6 +126,8 @@ static bool check_format(struct iris_inst *inst, u32 pixfmt, u32 type)
 
 	switch (type) {
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+		if (!iris_venc_input_fmt_allowed(inst, pixfmt, inst->codec))
+			return false;
 		if (ubwc->ubwc_enc_version) {
 			fmt = iris_venc_formats_out;
 			size = ARRAY_SIZE(iris_venc_formats_out);
@@ -153,6 +179,10 @@ static u32 find_format_by_index(struct iris_inst *inst, u32 index, u32 type)
 	if (index >= size)
 		return 0;
 
+	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
+	    !iris_venc_input_fmt_allowed(inst, fmt[index], inst->codec))
+		return 0;
+
 	return fmt[index];
 }
 
@@ -199,6 +229,9 @@ int iris_venc_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 			f->fmt.pix_mp.height = f_inst->fmt.pix_mp.height;
 			f->fmt.pix_mp.pixelformat = f_inst->fmt.pix_mp.pixelformat;
 		}
+		/* The P010 plane constraints allow a stride of 8192 bytes at most. */
+		if (pixmp->pixelformat == V4L2_PIX_FMT_P010)
+			pixmp->width = min(pixmp->width, IRIS_VENC_P010_MAX_WIDTH);
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
 		if (!supported) {
@@ -220,9 +253,27 @@ int iris_venc_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 	return 0;
 }
 
+/*
+ * The raw formats depend on the coded format (P010 is HEVC only). When a new
+ * coded format does not take the current raw format, the raw format falls
+ * back to NV12 at the same size, as the stateful encoder interface lets
+ * S_FMT on CAPTURE change the OUTPUT format.
+ */
+static void iris_venc_reset_input_fmt(struct iris_inst *inst)
+{
+	struct v4l2_format *fmt = inst->fmt_src;
+
+	fmt->fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+	fmt->fmt.pix_mp.plane_fmt[0].bytesperline = ALIGN(fmt->fmt.pix_mp.width, 128);
+	fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_INPUT);
+	inst->buffers[BUF_INPUT].min_count = iris_vpu_buf_count(inst, BUF_INPUT);
+	inst->buffers[BUF_INPUT].size = fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
+}
+
 static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
 {
 	struct v4l2_format *fmt;
+	bool reset_input;
 	u32 codec_align;
 	bool supported;
 
@@ -231,6 +282,12 @@ static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
 	supported = check_format(inst, f->fmt.pix_mp.pixelformat, f->type);
 	if (!supported)
 		return -EINVAL;
+
+	reset_input = !iris_venc_input_fmt_allowed(inst, inst->fmt_src->fmt.pix_mp.pixelformat,
+						   f->fmt.pix_mp.pixelformat);
+	if (reset_input &&
+	    vb2_is_busy(v4l2_m2m_get_vq(inst->m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)))
+		return -EBUSY;
 
 	codec_align = (f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_HEVC) ? 32 : 16;
 
@@ -249,6 +306,11 @@ static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
 		fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, codec_align);
 	}
 	fmt->fmt.pix_mp.num_planes = 1;
+	fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
+	inst->codec = f->fmt.pix_mp.pixelformat;
+	if (reset_input)
+		iris_venc_reset_input_fmt(inst);
+	/* The size depends on the coded format and on the input bit depth. */
 	fmt->fmt.pix_mp.plane_fmt[0].bytesperline = 0;
 	fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_OUTPUT);
 
@@ -262,8 +324,6 @@ static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
 
 	inst->buffers[BUF_OUTPUT].min_count = iris_vpu_buf_count(inst, BUF_OUTPUT);
 	inst->buffers[BUF_OUTPUT].size = fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
-	fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
-	inst->codec = f->fmt.pix_mp.pixelformat;
 	memcpy(f, fmt, sizeof(struct v4l2_format));
 
 	return 0;
@@ -272,6 +332,7 @@ static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
 static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
 {
 	struct v4l2_format *fmt, *output_fmt;
+	bool was_10bit;
 
 	iris_venc_try_fmt(inst, f);
 
@@ -279,12 +340,18 @@ static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
 		return -EINVAL;
 
 	fmt = inst->fmt_src;
+	was_10bit = iris_fmt_is_10bit(fmt->fmt.pix_mp.pixelformat);
 	fmt->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	fmt->fmt.pix_mp.width = ALIGN(f->fmt.pix_mp.width, 128);
 	fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, 32);
 	fmt->fmt.pix_mp.num_planes = 1;
 	fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
-	fmt->fmt.pix_mp.plane_fmt[0].bytesperline = ALIGN(f->fmt.pix_mp.width, 128);
+	/* P010 has two bytes per sample and a 256-byte aligned stride, as for decoding. */
+	if (f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010)
+		fmt->fmt.pix_mp.plane_fmt[0].bytesperline =
+			ALIGN(f->fmt.pix_mp.width * 2, 256);
+	else
+		fmt->fmt.pix_mp.plane_fmt[0].bytesperline = ALIGN(f->fmt.pix_mp.width, 128);
 	fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_INPUT);
 
 	fmt->fmt.pix_mp.colorspace = f->fmt.pix_mp.colorspace;
@@ -316,6 +383,11 @@ static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
 		inst->crop.height = fmt->fmt.pix_mp.height;
 
 		iris_venc_s_fmt_output(inst, output_fmt);
+	} else if (iris_fmt_is_10bit(fmt->fmt.pix_mp.pixelformat) != was_10bit) {
+		/* The bitstream buffer size depends on the input bit depth. */
+		output_fmt->fmt.pix_mp.plane_fmt[0].sizeimage =
+			iris_get_buffer_size(inst, BUF_OUTPUT);
+		inst->buffers[BUF_OUTPUT].size = output_fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
 	}
 
 	memcpy(f, fmt, sizeof(struct v4l2_format));
@@ -478,9 +550,40 @@ int iris_venc_g_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 	return 0;
 }
 
+/*
+ * The gen1 firmware runs an HEVC Main 10 session as 10-bit whatever the input
+ * format (for 8-bit input it warns that the encoded data will be random), and
+ * the internal buffers are sized from the input format. Require 10-bit input
+ * exactly for HEVC Main 10.
+ */
+static int iris_venc_check_bit_depth(struct iris_inst *inst)
+{
+	u32 pixfmt = inst->fmt_src->fmt.pix_mp.pixelformat;
+	bool ten_bit_in = iris_fmt_is_10bit(pixfmt);
+	bool main10 = inst->codec == V4L2_PIX_FMT_HEVC &&
+		      inst->fw_caps[PROFILE_HEVC].value == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10;
+
+	if (!iris_venc_is_gen1(inst) || ten_bit_in == main10)
+		return 0;
+
+	if (ten_bit_in)
+		dev_err(inst->core->dev,
+			"%p4cc input needs HEVC Main 10 (coded format %p4cc)\n",
+			&pixfmt, &inst->codec);
+	else
+		dev_err(inst->core->dev,
+			"HEVC Main 10 needs 10-bit input, not %p4cc\n", &pixfmt);
+
+	return -EINVAL;
+}
+
 int iris_venc_streamon_input(struct iris_inst *inst)
 {
 	int ret;
+
+	ret = iris_venc_check_bit_depth(inst);
+	if (ret)
+		return ret;
 
 	ret = iris_set_properties(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 	if (ret)
@@ -510,6 +613,10 @@ int iris_venc_streamon_input(struct iris_inst *inst)
 int iris_venc_streamon_output(struct iris_inst *inst)
 {
 	int ret;
+
+	ret = iris_venc_check_bit_depth(inst);
+	if (ret)
+		return ret;
 
 	ret = iris_set_properties(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	if (ret)

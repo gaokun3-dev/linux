@@ -462,6 +462,11 @@ static int iris_enum_framesizes(struct file *filp, void *fh,
 	fsize->stepwise.max_height = caps->max_frame_height;
 	fsize->stepwise.step_height = STEP_HEIGHT;
 
+	/* The P010 plane constraints allow a stride of 8192 bytes at most. */
+	if (inst->domain == ENCODER && fsize->pixel_format == V4L2_PIX_FMT_P010)
+		fsize->stepwise.max_width = min(fsize->stepwise.max_width,
+						IRIS_VENC_P010_MAX_WIDTH);
+
 	return ret;
 }
 
@@ -493,6 +498,11 @@ static int iris_enum_frameintervals(struct file *filp, void *fh,
 	    fival->width < caps->min_frame_width ||
 	    fival->height > caps->max_frame_height ||
 	    fival->height < caps->min_frame_height)
+		return -EINVAL;
+
+	/* As in iris_enum_framesizes(): P010 is limited by its plane constraints. */
+	if (fival->pixel_format == V4L2_PIX_FMT_P010 &&
+	    fival->width > IRIS_VENC_P010_MAX_WIDTH)
 		return -EINVAL;
 
 	mbpf = NUM_MBS_PER_FRAME(fival->height, fival->width);
