@@ -144,6 +144,11 @@ struct camss {
 	/* Fallback state for completing the notifier without unbound sensors */
 	struct delayed_work sensor_fallback_work;
 	bool notifier_complete;
+	/* fallback_lock protects the three flags below */
+	spinlock_t fallback_lock;
+	bool notifier_registered;
+	bool removing;
+	bool dropping_alternatives;
 	struct fwnode_handle *bound_sensors[8];
 	unsigned int num_bound_sensors;
 	struct media_device media_dev;
