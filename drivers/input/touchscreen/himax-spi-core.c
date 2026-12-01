@@ -32,6 +32,7 @@ MODULE_PARM_DESC(disable_pressure, "Disable ABS_MT_TOUCH_MAJOR and ABS_MT_PRESSU
 
 #include <drm/drm_panel.h>
 
+#include "himax-cascade.h"
 #include "hx-algo.h"
 
 #define HIMAX_BUS_RETRY					3
@@ -138,6 +139,12 @@ struct himax_ts_data {
 	struct touchscreen_properties props;
 	struct drm_panel_follower panel_follower;
 	struct delayed_work panel_reinit_work;
+	/* IC command mailbox and IDLE, see himax_send_command() */
+	u8 cmd_slot;
+	u8 idle_state;
+	u8 idle_requests;
+	bool ic_idle;
+	unsigned long idle_at;
 	/* frame checks, see himax_frame_valid() */
 	bool frame_checks;
 	u8 bad_frames;
@@ -148,9 +155,21 @@ struct himax_ts_data {
 
 static void himax_report_tracked_state(struct himax_ts_data *ts, bool report_on);
 static int himax_disable_fw_reload(struct himax_ts_data *ts);
+static void himax_idle_reset(struct himax_ts_data *ts);
+static int himax_cmd_clear(struct himax_ts_data *ts);
 static int himax_mcu_power_on_init(struct himax_ts_data *ts);
 static int himax_mcu_check_crc(struct himax_ts_data *ts, u32 start_addr,
 			       int reload_length, u32 *crc_result);
+
+/* ts->idle_state, see himax_idle_update() */
+enum himax_idle_state {
+	HIMAX_IDLE_BUSY,	/* something on the panel, or IDLE is off */
+	HIMAX_IDLE_WAIT,	/* quiet; ask at idle_at */
+	HIMAX_IDLE_ASKED,	/* enter-IDLE sent; next step at idle_at */
+	HIMAX_IDLE_ON,		/* the IC scans in IDLE */
+};
+
+static const char *const himax_idle_names[] = { "busy", "wait", "asked", "on" };
 
 /*
  * 1st byte is the spi function select, 2nd byte is the command belong to the
@@ -748,6 +767,7 @@ static int himax_hw_reinit(struct himax_ts_data *ts, bool check_crc)
 
 	himax_release_all_touches(ts);
 	ts->bad_frames = 0;
+	himax_idle_reset(ts);
 
 	ret = hx83121a_chip_detect(ts);
 	if (ret) {
@@ -774,6 +794,8 @@ static int himax_hw_reinit(struct himax_ts_data *ts, bool check_crc)
 	ret = himax_mcu_power_on_init(ts);
 	if (ret < 0)
 		dev_err(ts->dev, "%s: power-on init failed\n", __func__);
+	else if (himax_cmd_clear(ts))
+		dev_warn(ts->dev, "%s: clearing the command mailbox failed\n", __func__);
 
 out_enable_irq:
 	if (!ret)
@@ -808,6 +830,7 @@ static int himax_hw_reinit_retry(struct himax_ts_data *ts, bool check_crc,
 static void himax_power_down(struct himax_ts_data *ts)
 {
 	himax_release_all_touches(ts);
+	himax_idle_reset(ts);
 	gpiod_set_value_cansleep(ts->gpiod_rst, 1);
 }
 
@@ -1142,6 +1165,8 @@ HX_ALGO_ATTR_BOOL_RW(track_tap_snap);
 HX_ALGO_ATTR_S32_RW(track_filter_mincutoff);
 HX_ALGO_ATTR_S32_RW(track_filter_beta);
 HX_ALGO_ATTR_S32_RW(track_filter_dcutoff);
+/* IC */
+HX_ALGO_ATTR_S32_RW(idle_ms);
 HX_ALGO_ATTR_U8_RW(track_lost_frames);
 HX_ALGO_ATTR_U8_RW(track_fw_lost_frames);
 HX_ALGO_ATTR_U8_RW(debounce_base);
@@ -1171,6 +1196,10 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 	n += sysfs_emit_at(buf, n, "fw_resets         %u\n", st->fw_resets);
 	n += sysfs_emit_at(buf, n, "recoveries        %u\n", st->recoveries);
 	n += sysfs_emit_at(buf, n, "frame_checks      %u\n", ts->frame_checks);
+	n += sysfs_emit_at(buf, n, "idle_cmds         %u\n", st->idle_cmds);
+	n += sysfs_emit_at(buf, n, "idle_frames       %u\n", st->idle_frames);
+	n += sysfs_emit_at(buf, n, "ic_idle           %u\n", ts->ic_idle);
+	n += sysfs_emit_at(buf, n, "idle_state        %s\n", himax_idle_names[ts->idle_state]);
 	n += sysfs_emit_at(buf, n, "frames            %u\n", st->frames);
 	n += sysfs_emit_at(buf, n, "frames_reported   %u\n", st->frames_reported);
 	n += sysfs_emit_at(buf, n, "zones             %u\n", st->zones);
@@ -1301,6 +1330,7 @@ static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_track_filter_mincutoff.attr,
 	&dev_attr_track_filter_beta.attr,
 	&dev_attr_track_filter_dcutoff.attr,
+	&dev_attr_idle_ms.attr,
 	&dev_attr_stats.attr,
 	&dev_attr_contacts_log.attr,
 	NULL,
@@ -1485,6 +1515,171 @@ static void himax_frame_rejected(struct himax_ts_data *ts, bool now, const char 
 	himax_frame_recover(ts, why);
 }
 
+/* One HX83121A cascade per machine: this state is not per device. */
+static atomic_t himax_cascade_idle = ATOMIC_INIT(0);
+static atomic_long_t himax_cascade_pen_seen = ATOMIC_LONG_INIT(0);	/* jiffies, 0 = never */
+
+bool himax_hx83121a_ic_idle(void)
+{
+	return atomic_read(&himax_cascade_idle);
+}
+EXPORT_SYMBOL_GPL(himax_hx83121a_ic_idle);
+
+void himax_hx83121a_pen_active(void)
+{
+	atomic_long_set(&himax_cascade_pen_seen, jiffies | 1);
+}
+EXPORT_SYMBOL_GPL(himax_hx83121a_pen_active);
+
+/*
+ * The firmware takes commands through a mailbox of five 16-byte slots, used in
+ * turn: A8 8A, the command, 00, its parameter, and in the last word the 16-bit
+ * value that makes the eight little-endian words sum to zero.  The slot is
+ * written with its first two bytes zeroed, then the four-byte header, which
+ * hands it over, and read back; only then is the next slot used.  The
+ * vendor's Windows driver clears the slots and the write pointer at every
+ * start, before its reset; here it is done once the firmware runs again.
+ */
+#define HIMAX_CMD_SLOT_ADDR		0x10007550
+#define HIMAX_CMD_SLOTS			5
+#define HIMAX_CMD_PTR_ADDR		0x1000753c
+#define HIMAX_CMD_ENTER_IDLE		0x0a
+/* Status word 0 is 1 while the IC scans in IDLE. */
+#define HIMAX_STATUS_IDLE		0
+
+static int himax_cmd_clear(struct himax_ts_data *ts)
+{
+	u8 zero[HIMAX_CMD_SLOTS * 16] = { 0 };
+	int ret;
+
+	ret = himax_mcu_register_write(ts, HIMAX_CMD_SLOT_ADDR, zero, sizeof(zero));
+	if (!ret)
+		ret = himax_mcu_register_write(ts, HIMAX_CMD_PTR_ADDR, zero, HIMAX_REG_SZ);
+	return ret;
+}
+
+static int himax_send_command(struct himax_ts_data *ts, u8 cmd, u8 param)
+{
+	u32 addr = HIMAX_CMD_SLOT_ADDR + 16 * ts->cmd_slot;
+	u8 pkt[16] = { 0xa8, 0x8a, cmd, 0, param };
+	u8 back[16];
+	u32 sum = 0;
+	int i, ret;
+
+	for (i = 0; i < 14; i += 2)
+		sum += get_unaligned_le16(pkt + i);
+	put_unaligned_le16(-sum, pkt + 14);
+	pkt[0] = 0;
+	pkt[1] = 0;
+	ret = himax_mcu_register_write(ts, addr, pkt, sizeof(pkt));
+	if (!ret) {
+		pkt[0] = 0xa8;
+		pkt[1] = 0x8a;
+		ret = himax_mcu_register_write(ts, addr, pkt, HIMAX_REG_SZ);
+	}
+	if (!ret)
+		ret = himax_mcu_register_read(ts, addr, back, sizeof(back));
+	if (ret) {
+		dev_warn_ratelimited(ts->dev, "command %#x failed: %d\n", cmd, ret);
+		return ret;
+	}
+	ts->cmd_slot = (ts->cmd_slot + 1) % HIMAX_CMD_SLOTS;
+	return 0;
+}
+
+/*
+ * IDLE: with nothing on the panel for idle_ms the IC is asked to drop to its
+ * slow IDLE scan, in which it sends a frame every three seconds or so and
+ * wakes up by itself when a finger or the pen comes.  A frame is quiet
+ * without a zone, a track or the firmware's finger flag.  The pen leaves no
+ * trace in the master's frames, so the slave's driver reports pen use, and
+ * for HIMAX_PEN_IDLE_HOLD_MS after it IDLE is not requested, as by the
+ * vendor's Windows software.
+ *
+ * While the IC keeps scanning, enter-IDLE is sent again every
+ * HIMAX_IDLE_RETRY_MS, HIMAX_IDLE_MAX_REQUESTS times in all.  If the IC still
+ * scans HIMAX_IDLE_GIVE_UP_MS after the last one, or wakes up again with
+ * nothing on the panel, the wait starts over and it is asked again idle_ms
+ * later.  Times rather than frame counts, so this holds at any scan rate.
+ *
+ * The pen driver is told IDLE while the frames say so, and from the first
+ * enter-IDLE on (the slave slows down at once, while the master can send a
+ * few more frames as before) until the panel is touched, the IC wakes up or
+ * the wait starts over.
+ */
+#define HIMAX_PEN_IDLE_HOLD_MS		3000
+#define HIMAX_IDLE_RETRY_MS		100
+#define HIMAX_IDLE_MAX_REQUESTS		8
+#define HIMAX_IDLE_GIVE_UP_MS		1000
+
+static void himax_idle_set(struct himax_ts_data *ts, u8 state)
+{
+	ts->idle_state = state;
+	atomic_set(&himax_cascade_idle, ts->ic_idle || state >= HIMAX_IDLE_ASKED);
+}
+
+/* Every init resets the IC: it scans again, and commands start at slot 0. */
+static void himax_idle_reset(struct himax_ts_data *ts)
+{
+	ts->cmd_slot = 0;
+	ts->idle_requests = 0;
+	ts->ic_idle = false;
+	himax_idle_set(ts, HIMAX_IDLE_BUSY);
+}
+
+/* Restart the wait for idle_ms of quiet frames from now. */
+static void himax_idle_wait(struct himax_ts_data *ts, s32 ms)
+{
+	ts->idle_requests = 0;
+	ts->idle_at = jiffies + msecs_to_jiffies(ms);
+	himax_idle_set(ts, HIMAX_IDLE_WAIT);
+}
+
+static void himax_idle_update(struct himax_ts_data *ts, bool idle, bool quiet)
+{
+	struct hx_algo *algo = ts->algo;
+	unsigned long pen = atomic_long_read(&himax_cascade_pen_seen);
+	s32 ms = algo->idle_ms;
+	unsigned int next;
+
+	ts->ic_idle = idle;
+	if (idle)
+		algo->stats.idle_frames++;
+	if (pen && time_before(jiffies, pen + msecs_to_jiffies(HIMAX_PEN_IDLE_HOLD_MS)))
+		quiet = false;
+	if (!quiet) {
+		himax_idle_set(ts, HIMAX_IDLE_BUSY);
+		return;
+	}
+	if (idle) {
+		himax_idle_set(ts, HIMAX_IDLE_ON);
+		return;
+	}
+	if (ms <= 0) {
+		himax_idle_set(ts, HIMAX_IDLE_BUSY);
+		return;
+	}
+	/* quiet and scanning: just quiet, or awake again by itself */
+	if (ts->idle_state == HIMAX_IDLE_BUSY || ts->idle_state == HIMAX_IDLE_ON) {
+		himax_idle_wait(ts, ms);
+		return;
+	}
+	if (time_before(jiffies, ts->idle_at))
+		return;
+	if (ts->idle_requests >= HIMAX_IDLE_MAX_REQUESTS) {
+		himax_idle_wait(ts, ms);
+		return;
+	}
+	ts->idle_requests++;
+	next = ts->idle_requests < HIMAX_IDLE_MAX_REQUESTS ?
+	       HIMAX_IDLE_RETRY_MS : HIMAX_IDLE_GIVE_UP_MS;
+	ts->idle_at = jiffies + msecs_to_jiffies(next);
+	if (himax_send_command(ts, HIMAX_CMD_ENTER_IDLE, 0))
+		return;
+	algo->stats.idle_cmds++;
+	himax_idle_set(ts, HIMAX_IDLE_ASKED);
+}
+
 static void himax_report_tracked_state(struct himax_ts_data *ts, bool report_on)
 {
 	s32 x, y;
@@ -1632,6 +1827,15 @@ static irqreturn_t himax_ts_thread(int irq, void *data)
 
 	/* the coordinates reported here can be inspected with evtest */
 	himax_report_tracked_state(ts, report_on);
+
+	{
+		bool idle = himax_frame_status(ts->event_buf, HIMAX_STATUS_IDLE) == 1;
+		bool quiet = !algo->fw_finger && !algo->zone_count;
+
+		for (int i = 0; i < HIMAX_MAX_TOUCH && quiet; i++)
+			quiet = !algo->tracks[i].active;
+		himax_idle_update(ts, idle, quiet);
+	}
 
 out_unlock:
 	mutex_unlock(&ts->op_lock);
