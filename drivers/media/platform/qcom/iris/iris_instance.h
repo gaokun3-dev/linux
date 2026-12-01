@@ -24,6 +24,8 @@ struct iris_hfi_session_ops;
  * then both streamon) is carried out; see iris_vdec.c.
  */
 extern unsigned int iris_seek_mode;
+/* Whether to flush the output port when the EOS buffer returns; see iris_vdec.c */
+extern bool iris_eos_flush;
 
 /**
  * struct iris_inst - holds per video instance parameters
