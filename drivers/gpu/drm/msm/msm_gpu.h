@@ -241,6 +241,13 @@ struct msm_gpu {
 	/* work for handling GPU recovery: */
 	struct kthread_work recover_work;
 
+	/*
+	 * Set before queueing recover_work when the GPU itself is wedged and
+	 * must be reset even if the active ring has no pending submit, e.g.
+	 * a preemption that timed out while switching away from an idle ring.
+	 */
+	bool force_recover;
+
 	/** retire_event: notified when submits are retired: */
 	wait_queue_head_t retire_event;
 
