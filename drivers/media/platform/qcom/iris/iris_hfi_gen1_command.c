@@ -835,6 +835,13 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		packet->shdr.hdr.size += sizeof(*info);
 		break;
 	}
+	case HFI_PROPERTY_PARAM_VENC_HDR10_PQ_SEI: {
+		struct hfi_hdr10_pq_sei *in = pdata, *hdr10 = prop_data;
+
+		*hdr10 = *in;
+		packet->shdr.hdr.size += sizeof(*hdr10);
+		break;
+	}
 	default:
 		return -EINVAL;
 	}
