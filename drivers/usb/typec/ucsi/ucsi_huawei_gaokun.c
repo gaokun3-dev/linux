@@ -238,6 +238,17 @@ static void gaokun_ucsi_update_connector(struct ucsi_connector *con)
 {
 	struct gaokun_ucsi *uec = ucsi_get_drvdata(con->ucsi);
 
+	/*
+	 * The EC reports partner type UFP in every connector status, even with
+	 * nothing attached, and never sets the USB data flag, so UCSI has no
+	 * basis for a data role. The role of usb_0 (otg on Android, for USB
+	 * device mode) is left to userspace: drop the role switch UCSI has just
+	 * looked up (only usb_0 has one), which turns its role updates into
+	 * no-ops.
+	 */
+	usb_role_switch_put(con->usb_role_sw);
+	con->usb_role_sw = NULL;
+
 	if (con->num > uec->num_ports)
 		return;
 
