@@ -2291,6 +2291,25 @@ static void ucsi_init_work(struct work_struct *work)
 	}
 
 	dev_err_probe(ucsi->dev, ret, "PPM init failed\n");
+
+	/*
+	 * A failed ucsi_init() that leaves ucsi->connector NULL has registered
+	 * no connectors or unregistered those it registered, and the next run
+	 * starts with a PPM reset, so it can simply run again.
+	 */
+	if (ret == -ETIMEDOUT && !ucsi->connector &&
+	    ucsi->quirks & UCSI_RETRY_INIT_ON_TIMEOUT) {
+		if (ucsi->init_retries++ >= UCSI_INIT_RETRIES) {
+			dev_err(ucsi->dev, "PPM init failed %d times, stop trying\n",
+				UCSI_INIT_RETRIES + 1);
+			return;
+		}
+
+		dev_warn(ucsi->dev, "retrying PPM init (%d/%d)\n",
+			 ucsi->init_retries, UCSI_INIT_RETRIES);
+		queue_delayed_work(system_dfl_long_wq, &ucsi->work,
+				   UCSI_INIT_RETRY_DELAY);
+	}
 }
 
 /**
