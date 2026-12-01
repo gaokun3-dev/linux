@@ -236,7 +236,7 @@ himax_create_backlight(struct himax *ctx)
 		.type = BACKLIGHT_RAW,
 		.brightness = 512,
 		.max_brightness = 4095,
-		.scale = BACKLIGHT_SCALE_NON_LINEAR,
+		.scale = BACKLIGHT_SCALE_LINEAR,
 	};
 
 	return devm_backlight_device_register(dev, dev_name(dev), dev, ctx,
