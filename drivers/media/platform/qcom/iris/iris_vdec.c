@@ -242,6 +242,7 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		fmt->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 		fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
 		inst->codec = fmt->fmt.pix_mp.pixelformat;
+		inst->seq_event_seen = false;
 		codec_align = inst->codec == V4L2_PIX_FMT_HEVC ? 32 : 16;
 		fmt->fmt.pix_mp.width = ALIGN(f->fmt.pix_mp.width, codec_align);
 		fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, codec_align);
@@ -340,6 +341,8 @@ int iris_vdec_subscribe_event(struct iris_inst *inst, const struct v4l2_event_su
 		break;
 	case V4L2_EVENT_SOURCE_CHANGE:
 		ret = v4l2_src_change_event_subscribe(&inst->fh, sub);
+		if (!ret)
+			inst->src_change_subscribed = true;
 		break;
 	case V4L2_EVENT_CTRL:
 		ret = v4l2_ctrl_subscribe_event(&inst->fh, sub);
@@ -356,6 +359,8 @@ void iris_vdec_src_change(struct iris_inst *inst)
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
 	struct v4l2_event event = {0};
 	struct vb2_queue *src_q;
+
+	inst->seq_event_seen = true;
 
 	src_q = v4l2_m2m_get_src_vq(m2m_ctx);
 	if (!vb2_is_streaming(src_q))
