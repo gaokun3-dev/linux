@@ -336,6 +336,17 @@ int iris_close(struct file *filp)
 		mutex_unlock(&inst->lock);
 	}
 
+	/*
+	 * The control handler and the m2m context are freed below, the latter
+	 * after its release has stopped both queues and so handed every buffer
+	 * the driver still holds back to vb2. The firmware keeps answering for
+	 * this session until SESSION_END is acknowledged; from here on its
+	 * responses must not touch either of them.
+	 */
+	mutex_lock(&inst->lock);
+	inst->closing = true;
+	mutex_unlock(&inst->lock);
+
 	v4l2_ctrl_handler_free(&inst->ctrl_handler);
 	v4l2_m2m_ctx_release(inst->m2m_ctx);
 	v4l2_m2m_release(inst->m2m_dev);
