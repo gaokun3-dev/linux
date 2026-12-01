@@ -54,6 +54,7 @@ struct hx_contact {
 	u16  area;
 	s32  signal_sum;
 	bool is_edge;
+	u16  zone_area;   /* area of the macro-zone this contact came from */
 };
 
 /**
@@ -145,6 +146,7 @@ struct hx_newlog {
 	u16  area;
 	s32  signal_sum;
 	bool is_edge;
+	u16  zone_area;
 };
 
 /**
