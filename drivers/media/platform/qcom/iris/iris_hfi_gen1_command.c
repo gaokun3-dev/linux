@@ -3,6 +3,9 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/math64.h>
+#include <linux/time64.h>
+
 #include "iris_hfi_gen1.h"
 #include "iris_hfi_gen1_defines.h"
 #include "iris_instance.h"
@@ -327,12 +330,23 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 		return iris_hfi_queue_cmd_write(inst->core, &com_ip_pkt,
 						com_ip_pkt.shdr.hdr.size);
 	} else {
+		/*
+		 * The encoder firmware's rate control reads the timestamp as
+		 * microseconds, but v4l2 timestamps are nanoseconds; sending ns
+		 * makes the computed frame rate ~1000x too low, so the per-frame
+		 * bit budget (bitrate / fps) is ~1000x too high and the output
+		 * overshoots the target bitrate. Send us like venus (helpers.c
+		 * do_div NSEC_PER_USEC); the response path converts back. The
+		 * decoder above keeps the ns pass-through.
+		 */
+		u64 ts_us = div_u64(buf->timestamp, NSEC_PER_USEC);
+
 		uncom_ip_pkt.shdr.hdr.size =
 			sizeof(struct hfi_session_empty_buffer_uncompressed_pkt);
 		uncom_ip_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_EMPTY_BUFFER;
 		uncom_ip_pkt.shdr.session_id = inst->session_id;
-		uncom_ip_pkt.time_stamp_hi = upper_32_bits(buf->timestamp);
-		uncom_ip_pkt.time_stamp_lo = lower_32_bits(buf->timestamp);
+		uncom_ip_pkt.time_stamp_hi = upper_32_bits(ts_us);
+		uncom_ip_pkt.time_stamp_lo = lower_32_bits(ts_us);
 		uncom_ip_pkt.view_id = 0;
 		uncom_ip_pkt.flags = buf->flags;
 		uncom_ip_pkt.mark_target = 0;
