@@ -297,8 +297,8 @@ static void iris_sys_error_handler(struct work_struct *work)
 	if (ret < 0) {
 		/* Runtime PM is disabled during system sleep: retry later. */
 		if (ret == -EACCES)
-			schedule_delayed_work(&core->sys_error_handler,
-					      msecs_to_jiffies(HW_RESPONSE_TIMEOUT_VALUE));
+			queue_delayed_work(system_freezable_wq, &core->sys_error_handler,
+					   msecs_to_jiffies(HW_RESPONSE_TIMEOUT_VALUE));
 		else
 			dev_err(core->dev, "cannot resume to reload the firmware: %d\n", ret);
 		return;
@@ -469,7 +469,8 @@ static int __maybe_unused iris_pm_resume(struct device *dev)
 		core->state = IRIS_CORE_ERROR;
 		list_for_each_entry(inst, &core->instances, list)
 			iris_inst_change_state(inst, IRIS_INST_ERROR);
-		schedule_delayed_work(&core->sys_error_handler, msecs_to_jiffies(10));
+		queue_delayed_work(system_freezable_wq, &core->sys_error_handler,
+				   msecs_to_jiffies(10));
 	}
 	pm_runtime_mark_last_busy(core->dev);
 
