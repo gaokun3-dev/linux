@@ -1410,16 +1410,27 @@ int iris_set_intra_period(struct iris_inst *inst, enum platform_inst_fw_cap_type
 	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
 	struct hfi_intra_period intra_period;
 
-	if (!gop_size || b_frame >= gop_size)
-		return -EINVAL;
+	if (!gop_size) {
+		/*
+		 * A GOP size of 0 asks for no periodic intra frames: the client
+		 * requests key frames itself (V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME).
+		 * The firmware has no such mode, and without an intra period it
+		 * codes every frame as an intra frame, so give it the longest one.
+		 */
+		intra_period.pframes = HFI_INTRA_PERIOD_MAX_PFRAMES;
+		intra_period.bframes = b_frame;
+	} else {
+		if (b_frame >= gop_size)
+			return -EINVAL;
 
-	/*
-	 * intra_period represents the length of a GOP, which includes both P-frames
-	 * and B-frames. The counts of P-frames and B-frames within a GOP must be
-	 * communicated to the firmware.
-	 */
-	intra_period.pframes = (gop_size - 1) / (b_frame + 1);
-	intra_period.bframes = b_frame;
+		/*
+		 * intra_period represents the length of a GOP, which includes both
+		 * P-frames and B-frames. The counts of P-frames and B-frames within
+		 * a GOP must be communicated to the firmware.
+		 */
+		intra_period.pframes = (gop_size - 1) / (b_frame + 1);
+		intra_period.bframes = b_frame;
+	}
 
 	return hfi_ops->session_set_property(inst, hfi_id,
 					     HFI_HOST_FLAGS_NONE,
