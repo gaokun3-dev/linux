@@ -272,9 +272,21 @@ int iris_vb2_buf_prepare(struct vb2_buffer *vb)
 		if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
 		    vb2_plane_size(vb, 0) < iris_get_buffer_size(inst, BUF_OUTPUT))
 			return -EINVAL;
-		if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
-		    vb2_plane_size(vb, 0) < iris_get_buffer_size(inst, BUF_INPUT))
-			return -EINVAL;
+		if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+			u32 input_size;
+
+			/*
+			 * Decoder input buffers keep the size set by S_FMT:
+			 * a resolution change in the stream does not resize
+			 * them.
+			 */
+			if (inst->domain == DECODER)
+				input_size = inst->buffers[BUF_INPUT].size;
+			else
+				input_size = iris_get_buffer_size(inst, BUF_INPUT);
+			if (vb2_plane_size(vb, 0) < input_size)
+				return -EINVAL;
+		}
 	}
 	return 0;
 }
