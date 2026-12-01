@@ -699,8 +699,8 @@ static void ath11k_wow_suspend_crashed(struct ath11k *ar)
 }
 
 /*
- * The reset disables the interrupts and the restart enables them again, so
- * it needs them enabled to start with: undo the suspend's disabling.
+ * Undo the suspend's disabling of the interrupts, so that the reset finds them
+ * the way a crash at any other time leaves them.
  */
 static void ath11k_wow_resume_crashed(struct ath11k *ar)
 {
@@ -726,11 +726,24 @@ static void ath11k_wow_undo_setup(struct ath11k *ar)
 	ath11k_dp_rx_pktlog_start(ar->ab);
 }
 
+static bool ath11k_wow_rings_ready(struct ath11k_base *ab)
+{
+	bool ready;
+
+	mutex_lock(&ab->core_lock);
+	ready = !test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
+		ath11k_dp_rx_mon_status_allocated(ab);
+	mutex_unlock(&ab->core_lock);
+
+	return ready;
+}
+
 int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 			  struct cfg80211_wowlan *wowlan)
 {
 	struct ath11k *ar = hw->priv;
 	bool declined = false;
+	bool rings_ready;
 	int ret;
 
 	ret = ath11k_mac_wait_tx_complete(ar);
@@ -739,14 +752,18 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 		return ret;
 	}
 
+	/* core_lock nests outside conf_mutex in crash recovery */
+	rings_ready = ath11k_wow_rings_ready(ar->ab);
+
 	mutex_lock(&ar->conf_mutex);
 
 	/*
-	 * Crash recovery frees and rebuilds the rings reaped below. Suspend
-	 * without WoW instead: mac80211 then stops the device, and
+	 * Crash recovery frees and rebuilds the rings reaped below, and the
+	 * radio can be ON without them when a restart ended on dead firmware.
+	 * Suspend without WoW instead: mac80211 then stops the device, and
 	 * ath11k_core_suspend() waits for the recovery.
 	 */
-	if (ar->state != ATH11K_STATE_ON) {
+	if (ar->state != ATH11K_STATE_ON || !rings_ready) {
 		ath11k_warn(ar->ab, "device state %d, suspending without wow\n",
 			    ar->state);
 		ret = -EBUSY;
