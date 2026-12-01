@@ -1126,16 +1126,17 @@ static ssize_t contacts_log_show(struct device *dev,
 	struct hx_algo *algo = ((struct himax_ts_data *)dev_get_drvdata(dev))->algo;
 	int n = 0, k;
 
-	n += sysfs_emit_at(buf, n, "  seq      x      y  area   signal edge\n");
+	n += sysfs_emit_at(buf, n, "  seq      x      y  area  zone   signal edge\n");
 	for (k = 0; k < HX_NEWLOG; k++) {
 		struct hx_newlog *lg =
 			&algo->newlog[(algo->newlog_head + k) % HX_NEWLOG];
 
 		if (!lg->seq)
 			continue;
-		n += sysfs_emit_at(buf, n, "%5u %6d %6d %5u %8d %4u\n",
+		n += sysfs_emit_at(buf, n, "%5u %6d %6d %5u %5u %8d %4u\n",
 					   lg->seq, lg->x, lg->y, lg->area,
-					   lg->signal_sum, lg->is_edge ? 1 : 0);
+					   lg->zone_area, lg->signal_sum,
+					   lg->is_edge ? 1 : 0);
 	}
 	return n;
 }
@@ -1627,6 +1628,13 @@ static int himax_spi_probe(struct spi_device *spi)
 	if (!ts->algo)
 		return -ENOMEM;
 	hx_algo_init_defaults(ts->algo);
+	/*
+	 * With the TOUCH_MAJOR/PRESSURE axes registered, reporting the constants
+	 * (1 and 4095) that pressure_enabled=false selects is never what anyone
+	 * wants -- every contact becomes a needle point.  Follow the axes: report
+	 * real values whenever the axes exist.  Still writable through sysfs.
+	 */
+	ts->algo->pressure_enabled = !disable_pressure;
 
 	spin_lock_init(&ts->irq_lock);
 	mutex_init(&ts->op_lock);
