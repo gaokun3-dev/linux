@@ -54,6 +54,7 @@ properties:
 
   backlight: true
   ports: true
+  rotation: true
 
 required:
   - compatible
