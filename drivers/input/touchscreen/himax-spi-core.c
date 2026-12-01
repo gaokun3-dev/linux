@@ -1025,6 +1025,8 @@ HX_ALGO_ATTR_S16_RW(peak_threshold);
 HX_ALGO_ATTR_U16_RW(iso_nbr_ratio_q8);
 HX_ALGO_ATTR_U8_RW(edge_min_area);
 HX_ALGO_ATTR_BOOL_RW(palm_enabled);
+HX_ALGO_ATTR_BOOL_RW(palm_zone_scan);
+HX_ALGO_ATTR_U16_RW(palm_contact_area);
 HX_ALGO_ATTR_U8_RW(palm_area_threshold);
 HX_ALGO_ATTR_S32_RW(palm_signal_threshold);
 HX_ALGO_ATTR_S16_RW(palm_density_low);
@@ -1059,6 +1061,8 @@ static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_iso_nbr_ratio_q8.attr,
 	&dev_attr_edge_min_area.attr,
 	&dev_attr_palm_enabled.attr,
+	&dev_attr_palm_zone_scan.attr,
+	&dev_attr_palm_contact_area.attr,
 	&dev_attr_palm_area_threshold.attr,
 	&dev_attr_palm_signal_threshold.attr,
 	&dev_attr_palm_density_low.attr,
