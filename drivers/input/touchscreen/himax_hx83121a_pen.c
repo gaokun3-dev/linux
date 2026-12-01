@@ -19,7 +19,12 @@
  *      /dev/gk3_pen (blocking read / poll, one struct pen_rec per read);
  *   6. re-initialises the slave when the header stops reading 5a a5 or reads
  *      keep failing, and, from a 1 s watchdog that follows the panel, when no
- *      frame arrived for a second while the screen is on.  The slave has no
+ *      frame arrived for a second while the screen is on.  While himax-spi
+ *      has put the IC in IDLE the slave sends a frame only every three
+ *      seconds or so, so neither counts then, as long as frames still come
+ *      (see pen_ic_idle()).  Every frame with the pen in it, and every
+ *      write from userspace (7.), tells himax-spi that the pen is in use,
+ *      and himax-spi then does not ask for IDLE for a while.  The slave has no
  *      reset line: every master reset (screen off/on, himax-spi recovery)
  *      takes it down too, and an unconfigured slave raises no interrupts at
  *      all, so in use_irq mode only the watchdog can notice.  The interrupt
@@ -37,7 +42,10 @@
  *      writes to /dev/gk3_pen whenever the pen controller reports activity
  *      (its reports start as soon as the pen is picked up, before it is
  *      anywhere near the screen): that switches the interrupt back on at
- *      once and keeps the slave awake while the pen is in use;
+ *      once, keeps it on while the pen is in use, and keeps himax-spi from
+ *      asking for IDLE.  An IC already in IDLE stays there until it notices
+ *      the pen itself, as with the vendor's software, which does not force
+ *      it out either;
  *   8. registers the pen's battery as power supply "m-pencil" (scope device,
  *      so healthd leaves it out of the system battery).  The pen controller
  *      reports the level (event 0x08, percent) and charging (0x09) to
@@ -57,7 +65,8 @@
  * double-tap.  Without it the pen still shows as connected but pressure
  * stays off.
  *
- * It never touches the master, so finger touch is unaffected.
+ * It never touches the master, so finger touch is unaffected; it only tells
+ * himax-spi when the pen is in use.
  *
  * Bus protocol: same as himax-spi-core.c (himax_spi_read/write,
  * himax_mcu_register_read/write, himax_mcu_interface_on) with the slave's
@@ -88,6 +97,8 @@
 #include <linux/workqueue.h>
 
 #include <drm/drm_panel.h>
+
+#include "himax-cascade.h"
 
 static int spi_mode = 3;
 module_param(spi_mode, int, 0444);
@@ -190,6 +201,7 @@ struct gk3_pen {
 
 	u32 bad_frames, reinits;
 	unsigned long last_reinit;
+	unsigned long hdr_seen;		/* jiffies of the last frame with 5a a5 */
 
 	/* screen state from the panel, and the stall watchdog */
 	struct drm_panel_follower follower;
@@ -205,6 +217,27 @@ struct gk3_pen {
 	u32 idle_enters, idle_polls;
 	u32 hints, hint_wakes;		/* pen-in-use writes, and those that ended idle */
 };
+
+/*
+ * While himax-spi has put the IC in IDLE the slave sends a frame only every
+ * three seconds or so (once 6 s, at IDLE entry), so neither a read without
+ * a new frame nor a second without one means trouble then, as long as
+ * frames still come at all: a slave that a master reset took down sends
+ * none, and is re-initialised once IDLE_FRAME_GAP has passed without one.
+ */
+#define IDLE_FRAME_GAP		msecs_to_jiffies(10000)
+
+static bool pen_ic_idle(struct gk3_pen *p)
+{
+	return himax_hx83121a_ic_idle() &&
+	       time_before(jiffies, p->hdr_seen + IDLE_FRAME_GAP);
+}
+
+/* Frames from before a master reset say nothing about the slave after it. */
+static void pen_forget_frames(struct gk3_pen *p)
+{
+	p->hdr_seen = jiffies - IDLE_FRAME_GAP;
+}
 
 /*
  * There is one slave; opening the char device finds it here.  Each open
@@ -451,12 +484,15 @@ static void pen_account(struct gk3_pen *p, const u8 *d, ktime_t t)
 		if (HDR_OK(d)) {
 			p->pen_frames++;
 			p->pen_seen = jiffies;
+			himax_hx83121a_pen_active();
 		}
 	}
 	if (valid2)
 		p->tx2_valid++;
-	if (HDR_OK(d))
+	if (HDR_OK(d)) {
 		memcpy(p->last, d, FRAME_LEN);
+		p->hdr_seen = jiffies;
+	}
 
 	r->t_ns = ktime_to_ns(t);
 	r->seq = p->seq++;
@@ -489,10 +525,13 @@ static void pen_read_and_account(struct gk3_pen *p)
 	 * writes.  It then stops prefixing frames with 5a a5 (or stops
 	 * answering), so redo the init, at most once a second.
 	 */
-	if (ret || !HDR_OK(frame))
-		p->bad_frames++;
-	else
+	if (ret || !HDR_OK(frame)) {
+		/* in IDLE most reads find no new frame */
+		if (ret || !pen_ic_idle(p))
+			p->bad_frames++;
+	} else {
 		p->bad_frames = 0;
+	}
 	if (p->bad_frames >= REINIT_AFTER && time_after(jiffies, p->last_reinit + HZ)) {
 		p->last_reinit = jiffies;
 		p->reinits++;
@@ -641,7 +680,8 @@ static void pen_watchdog_fn(struct work_struct *work)
 	if (!READ_ONCE(p->panel_on) || READ_ONCE(p->gone))
 		return;
 	mutex_lock(&p->lock);
-	if (p->frames == p->wd_frames) {
+	/* in IDLE the slave sends a frame only every three seconds or so */
+	if (p->frames == p->wd_frames && !pen_ic_idle(p)) {
 		p->wd_reinits++;
 		p->init_ret = pen_hw_init(p, false);
 		dev_info(&p->spi->dev, "watchdog: no frame for 1 s, re-init #%u: %d\n",
@@ -665,6 +705,8 @@ static int pen_panel_enabled(struct drm_panel_follower *f)
 
 	mutex_lock(&p->lock);
 	p->pen_seen = jiffies;
+	/* the master was reset to turn the screen on */
+	pen_forget_frames(p);
 	mutex_unlock(&p->lock);
 	WRITE_ONCE(p->panel_on, true);
 	mod_delayed_work(system_freezable_wq, &p->watchdog, WD_PERIOD);
@@ -957,6 +999,7 @@ static ssize_t pen_cdev_write(struct file *f, const char __user *buf, size_t n, 
 	}
 	p->hints++;
 	p->pen_seen = jiffies;
+	himax_hx83121a_pen_active();
 	if (p->idle) {
 		p->hint_wakes++;
 		pen_set_idle(p, false);
@@ -1025,6 +1068,7 @@ static int gk3_pen_probe(struct spi_device *spi)
 	p->spi = spi;
 	p->tx1_peak_max = S16_MIN;
 	mutex_init(&p->lock);
+	pen_forget_frames(p);
 	INIT_DELAYED_WORK(&p->idle_poll, pen_idle_poll_fn);
 	init_waitqueue_head(&p->wq);
 	spi_set_drvdata(spi, p);
