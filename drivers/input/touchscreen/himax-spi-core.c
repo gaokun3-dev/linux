@@ -1101,6 +1101,9 @@ HX_ALGO_ATTR_S16_RW(edge_blend_q8);
 /* Tracking */
 HX_ALGO_ATTR_S32_RW(track_dist2_max);
 HX_ALGO_ATTR_S32_RW(track_tap_radius);
+HX_ALGO_ATTR_S32_RW(track_filter_mincutoff);
+HX_ALGO_ATTR_S32_RW(track_filter_beta);
+HX_ALGO_ATTR_S32_RW(track_filter_dcutoff);
 HX_ALGO_ATTR_U8_RW(track_lost_frames);
 HX_ALGO_ATTR_U8_RW(debounce_base);
 HX_ALGO_ATTR_BOOL_RW(track_smoothing);
@@ -1224,6 +1227,9 @@ static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_track_start_debounce.attr,
 	&dev_attr_track_jump_dist2.attr,
 	&dev_attr_track_tap_radius.attr,
+	&dev_attr_track_filter_mincutoff.attr,
+	&dev_attr_track_filter_beta.attr,
+	&dev_attr_track_filter_dcutoff.attr,
 	&dev_attr_stats.attr,
 	&dev_attr_contacts_log.attr,
 	NULL,
