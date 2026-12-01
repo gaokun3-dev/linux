@@ -4,6 +4,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/time64.h>
 #include <media/v4l2-mem2mem.h>
 
 #include "iris_hfi_gen1.h"
@@ -528,7 +529,13 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 			}
 		}
 	}
-	buf->timestamp = timestamp_us;
+	/*
+	 * The encoder path sent the input timestamp in us (firmware rate
+	 * control) and the firmware echoes us, so convert back to the ns that
+	 * v4l2 expects. The decoder sent ns and gets ns back unchanged.
+	 */
+	buf->timestamp = inst->domain == ENCODER ?
+			 timestamp_us * NSEC_PER_USEC : timestamp_us;
 
 	switch (pic_type) {
 	case HFI_GEN1_PICTURE_IDR:
