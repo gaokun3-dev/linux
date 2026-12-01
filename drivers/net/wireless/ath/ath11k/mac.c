@@ -9295,7 +9295,14 @@ ath11k_mac_op_reconfig_complete(struct ieee80211_hw *hw,
 				complete(&ab->reset_complete);
 				ab->is_reset = false;
 				atomic_set(&ab->fail_cont_count, 0);
+				/*
+				 * Stay awake a little longer: WoW on firmware
+				 * that has only just restarted crashes it again,
+				 * and the connection needs a moment to return.
+				 */
 				__pm_relax(ab->recovery_ws);
+				pm_wakeup_ws_event(ab->recovery_ws,
+						   ATH11K_RECOVERY_SETTLE_MS, false);
 				ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset success\n");
 			}
 		}
