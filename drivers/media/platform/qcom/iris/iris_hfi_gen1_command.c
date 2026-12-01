@@ -236,13 +236,15 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 				ret = iris_wait_for_session_response(inst, true);
 			}
 		} else if (READ_ONCE(iris_seek_mode) == 1 && V4L2_TYPE_IS_OUTPUT(plane) &&
+			   !inst->closing &&
 			   inst->state == IRIS_INST_INPUT_STREAMING &&
 			   inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
 			/*
 			 * OUTPUT streamoff after CAPTURE streamoff (a seek, or the first half of
 			 * a stop): flush and keep the session loaded and started, as venus
 			 * vdec_stop_output() does. The next streamon continues it;
-			 * iris_close() stops it if none comes.
+			 * iris_close() stops it if none comes. A closing instance
+			 * gets no further streamon, so it is stopped right here.
 			 */
 			reinit_completion(&inst->flush_completion);
 
