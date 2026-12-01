@@ -893,6 +893,10 @@ struct v4l2_pix_format {
 #define V4L2_META_FMT_RPPX1_PARAMS	v4l2_fourcc('D', 'R', '1', 'P') /* Dreamchip RPP-X1 Parameters */
 #define V4L2_META_FMT_RPPX1_STATS	v4l2_fourcc('D', 'R', '1', 'S') /* Dreamchip RPP-X1 Statistics */
 
+/* Vendor specific - used for Qualcomm CAMSS Titan 17x IFE pixel pipeline */
+#define V4L2_META_FMT_QCOM_IFE17X_PARAMS	v4l2_fourcc('Q', 'I', '7', 'P') /* Qualcomm IFE 17x Parameters */
+#define V4L2_META_FMT_QCOM_IFE17X_STATS	v4l2_fourcc('Q', 'I', '7', 'S') /* Qualcomm IFE 17x 3A Statistics */
+
 #ifdef __KERNEL__
 /*
  * Line-based metadata formats. Remember to update v4l_fill_fmtdesc() when
