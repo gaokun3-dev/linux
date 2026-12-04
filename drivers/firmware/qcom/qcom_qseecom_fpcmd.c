@@ -27,6 +27,8 @@
 #include <linux/string.h>
 #include <linux/crc32.h>
 #include <linux/ktime.h>
+#include <linux/suspend.h>
+#include <linux/workqueue.h>
 #include <linux/unaligned.h>
 #include "gaokun3_fpcmd.h"
 #include "gaokun3_fpcmd_goodix.h"
@@ -40,6 +42,8 @@
 static_assert(GDX_IMG_WIDTH == GAOKUN3_FPCMD_GOODIX_WIDTH);
 static_assert(GDX_IMG_HEIGHT == GAOKUN3_FPCMD_GOODIX_HEIGHT);
 static_assert(GDX_IMG_PIXELS * sizeof(u16) <= FP_CAPTURE_MAX);
+static_assert(GDX_FDT_REPORT_DOWN == GAOKUN3_FPCMD_FDT_DOWN);
+static_assert(GDX_FDT_REPORT_UP == GAOKUN3_FPCMD_FDT_UP);
 #define FP_QSEE_SPI_READ 0x8020
 #define FP_QSEE_SPI_WRITE 0x8021
 #define FP_TA_ACK 0x5aa5
@@ -78,6 +82,7 @@ static u32 fp_sensor = GAOKUN3_FPCMD_SENSOR_FOCALTECH;
 static bool fp_inited;
 
 static void gdx_reset_state(void);
+static int gdx_disarm(void);
 
 struct fp_qsee_header {
 	__le32 command;
@@ -184,6 +189,8 @@ static int fp_unload(void)
 		return -EIO;
 	if (!fp_loaded)
 		return 0;
+	/* Not even a failed shutdown may leave a re-arming after resume. */
+	gdx_disarm();
 	ret = qcom_scm_qseecom_app_shutdown(fp_app_id);
 	if (ret) {
 		fp_shutdown_failed = true;
@@ -708,6 +715,8 @@ static int fp_vendor_probe(void)
 /* The MCU sleeps after ~30 s idle and drops the command that wakes it. */
 #define GDX_IDLE_NOP_MS		5000
 #define GDX_TOUCH_AREAS		2
+/* The MCU acknowledges a command sent with bit 0 clear with this packet. */
+#define GDX_ACK_CMD		0xb0
 /* zlib CRC32 of the 224-byte type 14 template in gfspi.dll 1.1.143.622. */
 #define GDX_CFG_CRC32		0x7aa2ecf5
 
@@ -718,6 +727,15 @@ static struct {
 	bool ready;
 	u16 base[GDX_FDT_AREAS];
 	u16 threshold;
+	u16 fdt_delta;
+	/* GAOKUN3_FPCMD_FDT_DOWN/UP while the MCU is armed to report. */
+	u8 armed;
+	/* A report that came while waiting for the arming ack. */
+	u8 pending;
+	/* The finger last seen: areas covered and their readings. */
+	bool have_finger;
+	u16 finger_touch;
+	u16 finger[GDX_FDT_AREAS];
 } gdx;
 
 static void gdx_reset_state(void)
@@ -777,16 +795,22 @@ static int gdx_call(u32 type, u32 dev_cmd, const u8 *payload, size_t len,
 	return 0;
 }
 
-static int gdx_write(u8 cmd0, u8 cmd1, const u8 *data, size_t len)
+/* Every command ends an FDT arming. With ack, the MCU acknowledges it. */
+static int __gdx_write(u8 cmd0, u8 cmd1, const u8 *data, size_t len, bool ack)
 {
 	u8 frame[GDX_CFG_LEN + GDX_FRAME_OVERHEAD];
 	const u8 *rd;
 	size_t rl;
 	int n;
 
+	gdx.armed = 0;
+	gdx.pending = 0;
 	n = gdx_build_frame(frame, sizeof(frame), cmd0, cmd1, data, len);
 	if (n < 0)
 		return n;
+	/* Bit 0 of the command asks for no ack; the frame sum ignores it. */
+	if (ack)
+		frame[4] &= ~1;
 	n = gdx_call(GDX_REQ_WRITE, GDX_DEV_DEFAULT, frame, n, 0, &rd, &rl);
 	if (n) {
 		gdx.awake = false;
@@ -794,6 +818,11 @@ static int gdx_write(u8 cmd0, u8 cmd1, const u8 *data, size_t len)
 	}
 	gdx.last_cmd = ktime_get_boottime();
 	return 0;
+}
+
+static int gdx_write(u8 cmd0, u8 cmd1, const u8 *data, size_t len)
+{
+	return __gdx_write(cmd0, cmd1, data, len, false);
 }
 
 static int gdx_nop(void)
@@ -1037,6 +1066,7 @@ static int gdx_init(void)
 	if (ret)
 		goto out;
 	gdx.threshold = 2 * info.fdt_delta;
+	gdx.fdt_delta = info.fdt_delta;
 	gdx.ready = true;
 	fp_dbg("goodix ready, fdt base %u %u %u %u %u %u %u %u %u %u threshold %u\n",
 	       gdx.base[0], gdx.base[1], gdx.base[2], gdx.base[3], gdx.base[4],
@@ -1048,16 +1078,39 @@ out:
 }
 
 /*
+ * Follow the no-finger reference with readings taken without a finger. Areas
+ * within the threshold follow slow drift; areas well above it mean the
+ * reference was taken with a finger on the key, so they take the new value.
+ */
+static void gdx_track_base(const u16 *cur)
+{
+	int i, d;
+
+	for (i = 0; i < GDX_FDT_AREAS; i++) {
+		d = cur[i] - gdx.base[i];
+		if (d > gdx.threshold)
+			gdx.base[i] = cur[i];
+		else if (d >= -gdx.threshold)
+			gdx.base[i] += d / 4;
+	}
+}
+
+static void gdx_set_finger(u16 touch, const u16 *values)
+{
+	gdx.have_finger = true;
+	gdx.finger_touch = touch;
+	memcpy(gdx.finger, values, sizeof(gdx.finger));
+}
+
+/*
  * Finger presence from the FDT areas. A covered area reads lower than its
  * no-finger reference by more than twice the OTP FDT delta (the MCU's own
- * down/up thresholds sit at (v >> 1) -/+ delta). Areas within the threshold
- * follow slow drift; areas well above it mean the reference was taken with a
- * finger on the key, so they take the new value.
+ * down/up thresholds sit at (v >> 1) -/+ delta).
  */
 static int gdx_finger_status(u8 *status)
 {
-	u16 cur[GDX_FDT_AREAS];
-	int i, d, down = 0, ret;
+	u16 cur[GDX_FDT_AREAS], touch = 0;
+	int i, down = 0, ret;
 
 	if (!gdx.ready)
 		return -ENODEV;
@@ -1067,18 +1120,15 @@ static int gdx_finger_status(u8 *status)
 	if (ret)
 		return ret;
 	for (i = 0; i < GDX_FDT_AREAS; i++)
-		if (gdx.base[i] - cur[i] > gdx.threshold)
+		if (gdx.base[i] - cur[i] > gdx.threshold) {
+			touch |= BIT(i);
 			down++;
-	*status = down >= GDX_TOUCH_AREAS;
-	if (!*status) {
-		for (i = 0; i < GDX_FDT_AREAS; i++) {
-			d = cur[i] - gdx.base[i];
-			if (d > gdx.threshold)
-				gdx.base[i] = cur[i];
-			else if (d >= -gdx.threshold)
-				gdx.base[i] += d / 4;
 		}
-	}
+	*status = down >= GDX_TOUCH_AREAS;
+	if (*status)
+		gdx_set_finger(touch, cur);
+	else
+		gdx_track_base(cur);
 	fp_dbg("goodix fdt %u %u %u %u %u %u %u %u %u %u down %d\n",
 	       cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
 	       cur[8], cur[9], down);
@@ -1104,7 +1154,8 @@ static int gdx_capture(size_t image_bytes)
 		return ret;
 	/*
 	 * The image is ready 100-130 ms after the request; until then the TA
-	 * reads nothing and says so. Without the IRQ line, poll for it. Each
+	 * reads nothing and says so. The driver does not take the IRQ line
+	 * (user space waits on it for finger reports), so poll for it. Each
 	 * empty poll still clocks the whole capacity over SPI, hence the wait.
 	 */
 	msleep(GDX_IMG_WAIT_MS);
@@ -1141,6 +1192,149 @@ static int gdx_capture(size_t image_bytes)
 	return 0;
 }
 
+/* Take a finger report: remember the finger, or follow the reference. */
+static u8 gdx_take_report(const struct gdx_packet *pkt)
+{
+	u16 touch, values[GDX_FDT_AREAS];
+	int kind;
+
+	kind = gdx_parse_fdt_report(pkt->cmd, pkt->data, pkt->len, &touch, values);
+	if (kind == GDX_FDT_REPORT_DOWN)
+		gdx_set_finger(touch, values);
+	else if (kind == GDX_FDT_REPORT_UP)
+		gdx_track_base(values);
+	else
+		return GAOKUN3_FPCMD_FDT_NONE;
+	gdx.armed = 0;
+	fp_dbg("goodix: finger %s, areas %#x\n",
+	       kind == GDX_FDT_REPORT_DOWN ? "down" : "up", touch);
+	return kind;
+}
+
+/*
+ * Finger-down detection is sent with an ack request, as Windows does; the ack
+ * comes about 10 ms later. A finger already on the key is reported about
+ * 60 ms after the arming. Lift-off detection is sent without an ack.
+ */
+static int gdx_arm(u8 mode)
+{
+	u8 payload[GDX_FDT_DOWN_LEN];
+	struct gdx_packet pkt;
+	int attempt, ret;
+	u8 report;
+
+	if (!gdx.ready)
+		return -ENODEV;
+	if (mode == GAOKUN3_FPCMD_FDT_UP && !gdx.have_finger)
+		return -EINVAL;
+	ret = gdx_wake();
+	if (ret)
+		return ret;
+	if (mode == GAOKUN3_FPCMD_FDT_UP) {
+		gdx_fdt_up_payload(payload, gdx.finger, gdx.finger_touch,
+				   gdx.fdt_delta);
+		ret = gdx_write(3, 2, payload, GDX_FDT_UP_LEN);
+		if (!ret)
+			gdx.armed = mode;
+		return ret;
+	}
+	gdx_fdt_down_payload(payload, gdx.base,
+			     (u16)(ktime_to_ms(ktime_get_boottime()) % 60000));
+	ret = __gdx_write(3, 1, payload, GDX_FDT_DOWN_LEN, true);
+	if (ret)
+		return ret;
+	for (attempt = 0; attempt < 10; attempt++) {
+		msleep(5);
+		ret = gdx_read(GDX_DEV_DEFAULT, GDX_READ_CAP, &pkt);
+		if (ret == -ENODATA || ret == -EPROTO || ret == -EBADMSG)
+			continue;
+		if (ret)
+			break;
+		if (pkt.cmd == GDX_ACK_CMD && pkt.len && pkt.data[0] == (3 << 4 | 1 << 1)) {
+			gdx.armed = mode;
+			return 0;
+		}
+		/*
+		 * A finger report before the ack still answers the arming. It
+		 * was read, so the line will not rise for it: tell the caller.
+		 */
+		report = gdx_take_report(&pkt);
+		if (report) {
+			gdx.pending = report;
+			return 1;
+		}
+		fp_dbg("goodix: packet %#x while waiting for the FDT ack\n", pkt.cmd);
+		ret = -EPROTO;
+	}
+	gdx.awake = false;
+	pr_err("fpcmd: goodix finger-down arming got no ack: %d\n", ret);
+	return ret == -ENODATA || ret == -EBADMSG ? -EPROTO : ret;
+}
+
+/*
+ * A wait that ends without a report: stop arming again after resume. The MCU
+ * may still report until the next command; that packet is skipped like any
+ * late reply.
+ */
+static int gdx_disarm(void)
+{
+	gdx.armed = 0;
+	gdx.pending = 0;
+	return 0;
+}
+
+static int gdx_read_fdt(u8 *report)
+{
+	struct gdx_packet pkt;
+	int ret;
+
+	*report = GAOKUN3_FPCMD_FDT_NONE;
+	if (!gdx.ready)
+		return -ENODEV;
+	if (gdx.pending) {
+		*report = gdx.pending;
+		gdx.pending = 0;
+		return 0;
+	}
+	ret = gdx_read(GDX_DEV_DEFAULT, GDX_READ_CAP, &pkt);
+	if (ret == -ENODATA)
+		return 0;
+	if (ret)
+		return ret;
+	*report = gdx_take_report(&pkt);
+	if (!*report)
+		fp_dbg("goodix: packet %#x while armed\n", pkt.cmd);
+	return 0;
+}
+
+/* A report the MCU makes while the system is suspended is lost: arm again. */
+static void gdx_rearm_work(struct work_struct *work)
+{
+	int ret;
+
+	mutex_lock(&fp_lock);
+	if (fp_loaded && !fp_shutdown_failed && gdx.armed) {
+		ret = gdx_arm(gdx.armed);
+		if (ret < 0)
+			pr_warn("fpcmd: goodix FDT arming after resume failed: %d\n", ret);
+	}
+	mutex_unlock(&fp_lock);
+}
+static DECLARE_WORK(gdx_rearm, gdx_rearm_work);
+
+static int fp_pm_notify(struct notifier_block *nb, unsigned long action,
+			void *data)
+{
+	/* Freezable: never runs once the next suspend has frozen tasks. */
+	if (action == PM_POST_SUSPEND)
+		queue_work(system_freezable_wq, &gdx_rearm);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block fp_pm_nb = {
+	.notifier_call = fp_pm_notify,
+};
+
 static int gdx_probe(void)
 {
 	static const u8 zero2[2];
@@ -1163,7 +1357,7 @@ static long fp_ioctl(struct file *file, unsigned int command,
 {
 	void __user *argp = (void __user *)argument;
 	struct gaokun3_fpcmd_capture capture;
-	u32 sensor;
+	u32 sensor, mode;
 	u8 status;
 	int ret;
 
@@ -1240,6 +1434,35 @@ static long fp_ioctl(struct file *file, unsigned int command,
 		fp_capture_len = 0;
 		mutex_unlock(&fp_lock);
 		return ret;
+	case GAOKUN3_FPCMD_IOC_ARM_FDT:
+		if (copy_from_user(&mode, argp, sizeof(mode)))
+			return -EFAULT;
+		if (mode != GAOKUN3_FPCMD_FDT_NONE && mode != GAOKUN3_FPCMD_FDT_DOWN &&
+		    mode != GAOKUN3_FPCMD_FDT_UP)
+			return -EINVAL;
+		mutex_lock(&fp_lock);
+		if (!fp_loaded)
+			ret = -ENODEV;
+		else if (!fp_goodix())
+			ret = -EOPNOTSUPP;
+		else if (mode == GAOKUN3_FPCMD_FDT_NONE)
+			ret = gdx_disarm();
+		else
+			ret = gdx_arm(mode);
+		mutex_unlock(&fp_lock);
+		return ret;
+	case GAOKUN3_FPCMD_IOC_READ_FDT:
+		mutex_lock(&fp_lock);
+		if (!fp_loaded)
+			ret = -ENODEV;
+		else if (!fp_goodix())
+			ret = -EOPNOTSUPP;
+		else
+			ret = gdx_read_fdt(&status);
+		mutex_unlock(&fp_lock);
+		if (ret)
+			return ret;
+		return copy_to_user(argp, &status, sizeof(status)) ? -EFAULT : 0;
 	case GAOKUN3_FPCMD_IOC_GET_FINGER_STATUS:
 		mutex_lock(&fp_lock);
 		if (!fp_loaded)
@@ -1319,6 +1542,13 @@ static int __init fpcmd_init(void)
 		fp_capture_data = NULL;
 		return ret;
 	}
+	ret = register_pm_notifier(&fp_pm_nb);
+	if (ret) {
+		misc_deregister(&fp_miscdev);
+		vfree(fp_capture_data);
+		fp_capture_data = NULL;
+		return ret;
+	}
 	fp_dbg("registered /dev/%s; no TA call until an explicit ioctl\n",
 	       fp_miscdev.name);
 	return 0;
@@ -1327,6 +1557,8 @@ static int __init fpcmd_init(void)
 static void __exit fpcmd_exit(void)
 {
 	/* The load reference prevents exit while the TA is still active. */
+	unregister_pm_notifier(&fp_pm_nb);
+	cancel_work_sync(&gdx_rearm);
 	misc_deregister(&fp_miscdev);
 	vfree(fp_capture_data);
 	fp_capture_data = NULL;
