@@ -1002,8 +1002,11 @@
 		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
 		vddrfa1p8-supply = <&vreg_pmu_rfa_1p7>;
 
-		/* HACK: qmi-chip-id=18 */
-		qcom,calibration-variant = "NTM_TW220";
+		/*
+		 * linux-firmware lists HW_GK3 only under qmi-chip-id=2; this chip
+		 * reports 18, so board-2.bin carries an extra qmi-chip-id=18 name.
+		 */
+		qcom,calibration-variant = "HW_GK3";
 	};
 };
 
