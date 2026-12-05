@@ -429,11 +429,12 @@ static void gaokun_ucsi_handle_usb_mode(struct gaokun_ucsi_port *port)
 
 /*
  * Whether UCSI has given up initializing. ucsi_register() only queues
- * ucsi->work; ucsi_init() runs from it and sets ucsi->connector on success.
- * On failure it leaves ucsi->connector NULL and does not try again, except
- * for -EPROBE_DEFER, which queues the work once more. work_busy() is only a
- * snapshot, so the caller acts on this only when it holds for two USB
- * events in a row.
+ * ucsi->work, and ucsi_init() runs from it. When it fails, it leaves
+ * ucsi->connector NULL, unless only the CCI read at its end failed. The work
+ * is queued again only after -EPROBE_DEFER, -EAGAIN or, with
+ * UCSI_RETRY_INIT_ON_TIMEOUT, -ETIMEDOUT, each a limited number of times; a
+ * queued retry counts as busy. work_busy() is only a snapshot, so the caller
+ * acts on this only when it holds for two USB events in a row.
  */
 static bool gaokun_ucsi_init_failed(struct gaokun_ucsi *uec)
 {
@@ -680,6 +681,12 @@ static int gaokun_ucsi_probe(struct auxiliary_device *adev,
 	uec->ucsi = ucsi_create(dev, &gaokun_ucsi_ops);
 	if (IS_ERR(uec->ucsi))
 		return PTR_ERR(uec->ucsi);
+
+	/*
+	 * The EC sometimes completes a command but leaves BUSY set in the CCI,
+	 * so the command times out. It takes the next command normally.
+	 */
+	uec->ucsi->quirks |= UCSI_RETRY_INIT_ON_TIMEOUT;
 
 	ucsi_set_drvdata(uec->ucsi, uec);
 	auxiliary_set_drvdata(adev, uec);
