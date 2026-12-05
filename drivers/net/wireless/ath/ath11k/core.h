@@ -61,6 +61,7 @@
 
 extern unsigned int ath11k_frame_mode;
 extern bool ath11k_ftm_mode;
+extern unsigned int ath11k_wow_wakeup_ms;
 
 #define ATH11K_SCAN_TIMEOUT_HZ (20 * HZ)
 
@@ -1039,6 +1040,7 @@ struct ath11k_base {
 	struct workqueue_struct *workqueue_aux;
 	struct wakeup_source *recovery_ws;
 	struct wakeup_source *scan_ws;
+	struct wakeup_source *wow_ws;
 	struct work_struct reset_work;
 	atomic_t reset_count;
 	atomic_t recovery_count;
