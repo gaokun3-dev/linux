@@ -367,7 +367,8 @@ static int gaokun_ucsi_refresh(struct gaokun_ucsi *uec)
 	return idx;
 }
 
-static void gaokun_ucsi_handle_usb_mode(struct gaokun_ucsi_port *port)
+static void gaokun_ucsi_handle_usb_mode(struct gaokun_ucsi_port *port,
+					struct ucsi_connector *connector)
 {
 	struct gaokun_ucsi *uec = port->ucsi;
 	struct ucsi_connector *con;
@@ -400,7 +401,7 @@ static void gaokun_ucsi_handle_usb_mode(struct gaokun_ucsi_port *port)
 	 * port.
 	 */
 	if (idx < uec->ucsi->cap.num_connectors) {
-		con = &uec->ucsi->connector[idx];
+		con = &connector[idx];
 		if (con->port)
 			gaokun_set_orientation(con, port);
 	}
@@ -444,19 +445,36 @@ static bool gaokun_ucsi_init_failed(struct gaokun_ucsi *uec)
 	       !READ_ONCE(uec->ucsi->connector);
 }
 
+/*
+ * The connectors, or NULL while they may still go away. ucsi_init() sets
+ * ucsi->connector before it enables the notifications; if that fails, it
+ * clears it again and frees the connectors. It sets ucsi->ntfy only after
+ * that point, once the notifications are enabled; ucsi_connector_change()
+ * checks ucsi->ntfy for the same reason. Use the returned pointer rather
+ * than reading ucsi->connector again.
+ */
+static struct ucsi_connector *gaokun_ucsi_connectors(struct gaokun_ucsi *uec)
+{
+	if (!(READ_ONCE(uec->ucsi->ntfy) & UCSI_ENABLE_NTFY_CONNECTOR_CHANGE))
+		return NULL;
+
+	return READ_ONCE(uec->ucsi->connector);
+}
+
 /* Returns whether a port had an update */
 static bool gaokun_ucsi_usb_notify_ind(struct gaokun_ucsi *uec)
 {
+	struct ucsi_connector *connector = gaokun_ucsi_connectors(uec);
 	int idx;
 
-	if (!READ_ONCE(uec->ucsi->connector)) {
+	if (!connector) {
 		/*
 		 * On some boots the EC repeats a USB event about every 200 ms
 		 * until it is acknowledged. While UCSI is still initializing,
 		 * leave it unacknowledged: the repeat that arrives once the
-		 * connectors exist is handled in full. Once initialization has
-		 * failed, nothing will handle it, and the repeats would go on
-		 * until reboot, waking the system from suspend each time.
+		 * connectors are ready is handled in full. Once initialization
+		 * has failed, nothing will handle it, and the repeats would go
+		 * on until reboot, waking the system from suspend each time.
 		 * Acknowledge it then, without handling the port.
 		 */
 		if (!gaokun_ucsi_init_failed(uec))
@@ -481,7 +499,7 @@ static bool gaokun_ucsi_usb_notify_ind(struct gaokun_ucsi *uec)
 		return false;
 	}
 
-	gaokun_ucsi_handle_usb_mode(&uec->ports[idx]);
+	gaokun_ucsi_handle_usb_mode(&uec->ports[idx], connector);
 	return true;
 }
 
