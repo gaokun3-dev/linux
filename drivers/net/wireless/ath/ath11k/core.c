@@ -38,6 +38,11 @@ bool ath11k_ftm_mode;
 module_param_named(ftm_mode, ath11k_ftm_mode, bool, 0444);
 MODULE_PARM_DESC(ftm_mode, "Boots up in factory test mode");
 
+unsigned int ath11k_wow_wakeup_ms = 1000;
+module_param_named(wow_wakeup_ms, ath11k_wow_wakeup_ms, uint, 0644);
+MODULE_PARM_DESC(wow_wakeup_ms,
+		 "Keep the system awake this long after the firmware woke it from WoW (ms, 0: only count the wakeup)");
+
 static const struct ath11k_hw_params ath11k_hw_params[] = {
 	{
 		.hw_rev = ATH11K_HW_IPQ8074,
@@ -2952,6 +2957,7 @@ void ath11k_core_free(struct ath11k_base *ab)
 	destroy_workqueue(ab->workqueue);
 	wakeup_source_unregister(ab->recovery_ws);
 	wakeup_source_unregister(ab->scan_ws);
+	wakeup_source_unregister(ab->wow_ws);
 
 	kfree(ab);
 }
@@ -2980,6 +2986,8 @@ struct ath11k_base *ath11k_core_alloc(struct device *dev, size_t priv_size,
 	ab->recovery_ws = wakeup_source_register(dev, "ath11k_recovery");
 	/* Same for scans, see ath11k_mac_op_hw_scan(). */
 	ab->scan_ws = wakeup_source_register(dev, "ath11k_scan");
+	/* And for WoW wakeups, see ath11k_wmi_event_wow_wakeup_host(). */
+	ab->wow_ws = wakeup_source_register(dev, "ath11k_wow");
 
 	mutex_init(&ab->core_lock);
 	mutex_init(&ab->tbl_mtx_lock);
