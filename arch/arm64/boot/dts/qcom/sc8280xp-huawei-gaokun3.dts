@@ -780,6 +780,11 @@
 	};
 };
 
+&iris {
+	firmware-name = "qcom/sc8280xp/HUAWEI/gaokun3/qcvss8280.mbn";
+	status = "okay";
+};
+
 &mdss0 {
 	status = "okay";
 };
