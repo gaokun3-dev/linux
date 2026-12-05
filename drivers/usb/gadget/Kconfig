@@ -378,6 +378,19 @@ config USB_CONFIGFS_F_FS
 	  implemented in kernel space (for instance Ethernet, serial or
 	  mass storage) and other are implemented in user space.
 
+config USB_ANDROID_USB_STATE
+	tristate "android_usb class for Android's UsbDeviceManager"
+	depends on USB_CONFIGFS
+	help
+	  Android's UsbDeviceManager only runs when /sys/class/android_usb
+	  exists, and takes the gadget's connection state from
+	  /sys/class/android_usb/android0/state and its change uevents
+	  (USB_STATE=...), which Android kernels send from their configfs
+	  gadget. This creates that device with a writable state, which
+	  userspace fills in.
+
+	  Say Y only for Android.
+
 config USB_CONFIGFS_F_UAC1
 	bool "Audio Class 1.0"
 	depends on USB_CONFIGFS
