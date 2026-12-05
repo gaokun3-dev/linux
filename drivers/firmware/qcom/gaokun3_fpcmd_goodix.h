@@ -16,7 +16,8 @@
  *
  * OTP handling, the configuration patches and the INIT_FP_DATA layout follow
  * the Windows driver (gfspi.dll 1.1.143.622: ChicagoT_check_otp,
- * ChicagoT_check_and_parse_otp, send_init_data_to_ta).
+ * ChicagoT_check_and_parse_otp, send_init_data_to_ta), as do the finger
+ * detect (FDT) levels (gfFDTDownbase, gfFDTUPbase, ChicagoTSetMode).
  */
 #ifndef _GAOKUN3_FPCMD_GOODIX_H
 #define _GAOKUN3_FPCMD_GOODIX_H
@@ -32,6 +33,18 @@
 #define GDX_SENSOR_TYPE		14
 #define GDX_FDT_AREAS		10
 #define GDX_FDT_REPLY_LEN	(4 + 2 * GDX_FDT_AREAS)
+/*
+ * FDT down (3/1): 08 01, ten levels, a 2-byte time stamp.
+ * FDT up (3/2): 0a 01, ten levels.
+ */
+#define GDX_FDT_DOWN_LEN	(2 + 2 * GDX_FDT_AREAS + 2)
+#define GDX_FDT_UP_LEN		(2 + 2 * GDX_FDT_AREAS)
+/* The MCU's interrupt status in a finger report. */
+#define GDX_IRQ_FDT_DOWN	0x0002
+#define GDX_IRQ_FDT_UP		0x0200
+/* gdx_parse_fdt_report() results. */
+#define GDX_FDT_REPORT_DOWN	1
+#define GDX_FDT_REPORT_UP	2
 
 #define GDX_IMG_LINES		114
 #define GDX_IMG_LINE_BYTES	240
@@ -350,6 +363,72 @@ static inline int gdx_decode_image(const u8 *data, size_t len, u16 *out)
 				(u16)((acc[row] + 1) / 3);
 	}
 	return 0;
+}
+
+/* An FDT level register: the 8-bit level in the high byte, 0x80 below. */
+static inline u16 gdx_fdt_level(unsigned int level)
+{
+	return (u16)((level > 0xff ? 0xff : level) << 8 | 0x80);
+}
+
+/*
+ * Arm finger-down detection against the no-finger readings: an area reports a
+ * finger when it reads below its level, (v >> 1) of the no-finger value v
+ * minus the FDT delta the MCU has from the configuration.
+ */
+static inline void gdx_fdt_down_payload(u8 *out, const u16 *base, u16 stamp)
+{
+	int i;
+
+	out[0] = 0x08;
+	out[1] = 0x01;
+	for (i = 0; i < GDX_FDT_AREAS; i++)
+		put_unaligned_le16(gdx_fdt_level(base[i] >> 1), out + 2 + 2 * i);
+	put_unaligned_le16(stamp, out + 2 + 2 * GDX_FDT_AREAS);
+}
+
+/*
+ * Arm lift-off detection against the finger's readings: a covered area must
+ * rise above (v >> 1) + delta; an uncovered one gets a level it always
+ * exceeds. Without an OTP delta Windows uses 0x15.
+ */
+static inline void gdx_fdt_up_payload(u8 *out, const u16 *finger, u16 touch,
+				      unsigned int delta)
+{
+	int i;
+
+	if (!delta)
+		delta = 0x15;
+	out[0] = 0x0a;
+	out[1] = 0x01;
+	for (i = 0; i < GDX_FDT_AREAS; i++)
+		put_unaligned_le16((touch >> i) & 1 ?
+				   gdx_fdt_level((finger[i] >> 1) + delta) :
+				   gdx_fdt_level(delta < 2 ? 0 : delta - 2),
+				   out + 2 + 2 * i);
+}
+
+/*
+ * A finger report: the reply to FDT down (0x32) or up (0x34) with its
+ * interrupt status, the areas covered (bit i = area i) and the readings.
+ * Returns GDX_FDT_REPORT_DOWN or _UP, or 0 for any other packet.
+ */
+static inline int gdx_parse_fdt_report(u8 cmd, const u8 *data, size_t len,
+				       u16 *touch, u16 *values)
+{
+	u16 irq;
+	int i;
+
+	if (len < GDX_FDT_REPLY_LEN)
+		return 0;
+	irq = get_unaligned_le16(data);
+	if (!(cmd == (3 << 4 | 1 << 1) && irq == GDX_IRQ_FDT_DOWN) &&
+	    !(cmd == (3 << 4 | 2 << 1) && irq == GDX_IRQ_FDT_UP))
+		return 0;
+	*touch = get_unaligned_le16(data + 2);
+	for (i = 0; i < GDX_FDT_AREAS; i++)
+		values[i] = get_unaligned_le16(data + 4 + 2 * i);
+	return irq == GDX_IRQ_FDT_DOWN ? GDX_FDT_REPORT_DOWN : GDX_FDT_REPORT_UP;
 }
 
 #endif
