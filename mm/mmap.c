@@ -48,6 +48,7 @@
 #include <linux/sched/mm.h>
 #include <linux/ksm.h>
 #include <linux/memfd.h>
+#include <linux/ashmem.h>
 
 #include <linux/uaccess.h>
 #include <asm/cacheflush.h>
@@ -497,6 +498,11 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 		 * flags if necessary to avoid future seal violations.
 		 */
 		err = memfd_check_seals_mmap(file, &vma_flags);
+		if (err)
+			return (unsigned long)err;
+
+		/* The same for an ashmem region without PROT_WRITE. */
+		err = ashmem_check_mmap(file, &vma_flags);
 		if (err)
 			return (unsigned long)err;
 	} else {
