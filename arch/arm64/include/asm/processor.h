@@ -52,7 +52,17 @@
  * TASK_UNMAPPED_BASE - the lower boundary of the mmap VM area.
  */
 
+/*
+ * ARM64_USER_MMAP_WINDOW_39: keep 48-bit page tables but hand out user addresses
+ * below 2^39 unless mmap() is given a higher hint -- the same trick 52-bit VA
+ * uses to stay 48-bit compatible.  Android GKI kernels are 39-bit, so closed-source
+ * apps have only ever seen user pointers below 2^39.
+ */
+#ifdef CONFIG_ARM64_USER_MMAP_WINDOW_39
+#define DEFAULT_MAP_WINDOW_64	(UL(1) << 39)
+#else
 #define DEFAULT_MAP_WINDOW_64	(UL(1) << VA_BITS_MIN)
+#endif
 #define TASK_SIZE_64		(UL(1) << vabits_actual)
 #define TASK_SIZE_MAX		(UL(1) << VA_BITS)
 
