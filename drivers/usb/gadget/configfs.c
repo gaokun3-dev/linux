@@ -286,15 +286,28 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 
 	mutex_lock(&gi->lock);
 
-	if (!strlen(name)) {
+	/* Android's init.usb.configfs.rc writes "none" to unbind. */
+	if (!strlen(name) || !strcmp(name, "none")) {
 		ret = unregister_gadget(gi);
 		if (ret)
 			goto err;
 		kfree(name);
 	} else {
 		if (gi->composite.gadget_driver.udc_name) {
-			ret = -EBUSY;
-			goto err;
+			/*
+			 * Registered but not bound to that UDC: it was absent (a
+			 * dual-role controller in host mode), or binding failed
+			 * (a FunctionFS function not ready yet). Register again,
+			 * which binds if the UDC is there now.
+			 */
+			if (gi->composite.gadget_driver.is_bound ||
+			    strcmp(gi->composite.gadget_driver.udc_name, name)) {
+				ret = -EBUSY;
+				goto err;
+			}
+			ret = unregister_gadget(gi);
+			if (ret)
+				goto err;
 		}
 		gi->composite.gadget_driver.udc_name = name;
 		ret = usb_gadget_register_driver(&gi->composite.gadget_driver);
@@ -1983,7 +1996,6 @@ static const struct usb_gadget_driver configfs_driver_template = {
 	.driver = {
 		.owner          = THIS_MODULE,
 	},
-	.match_existing_only = 1,
 };
 
 static struct config_group *gadgets_make(
