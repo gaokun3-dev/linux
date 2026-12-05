@@ -788,6 +788,33 @@
 	};
 };
 
+&spi20 {
+	pinctrl-0 = <&spi20_default>;
+	pinctrl-names = "default";
+
+	status = "okay";
+
+	/*
+	 * The cascade slave of the panel's HX83121A pair, which senses the
+	 * active pen (ACPI THPB/HIMX0002 on \_SB.SP21).  It has no reset line
+	 * of its own: it is reset together with the master.
+	 */
+	pen@0 {
+		compatible = "himax,hx83121a-pen-slave";
+		reg = <0>;
+
+		interrupts-extended = <&tlmm 39 IRQ_TYPE_LEVEL_LOW>;
+
+		/* re-initialised after the screen comes back on */
+		panel = <&panel>;
+
+		spi-max-frequency = <12000000>;
+
+		pinctrl-0 = <&ts1_default>;
+		pinctrl-names = "default";
+	};
+};
+
 &iris {
 	firmware-name = "qcom/sc8280xp/HUAWEI/gaokun3/qcvss8280.mbn";
 	status = "okay";
@@ -1642,6 +1669,43 @@
 		};
 	};
 
+	/*
+	 * qup20 is gpio87-90 plus gpio92, but gpio92 is the rear camera
+	 * regulator enable on this board: only the four SPI pins are muxed.
+	 */
+	spi20_default: spi20-default-state {
+		miso-n-pins {
+			pins = "gpio87";
+			function = "qup20";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		mosi-n-pins {
+			pins = "gpio88";
+			function = "qup20";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-high;
+		};
+
+		clk-n-pins {
+			pins = "gpio89";
+			function = "qup20";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-high;
+		};
+
+		cs-n-pins {
+			pins = "gpio90";
+			function = "qup20";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-high;
+		};
+	};
+
 	spi6_default: spi6-default-state {
 		miso-n-pins {
 			pins = "gpio154";
@@ -1691,6 +1755,15 @@
 
 		reset-n-pins {
 			pins = "gpio99";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	ts1_default: ts1-default-state {
+		int-n-pins {
+			pins = "gpio39";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-disable;
