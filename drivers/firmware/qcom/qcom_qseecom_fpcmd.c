@@ -378,31 +378,31 @@ static int fp_read_indirect_byte(u8 *result)
 	int ret;
 
 	/* Windows ReadInfo_Indirectly asks the TA for one byte but accepts the
-	 * transport result as an opaque response; this command does not always
-	 * return the normal sensor frame used by 0x88. */
+	 * transport result as an opaque response.  The MCU firmware embedded in
+	 * the Windows driver has no handler for 0x89 and queues no reply, so
+	 * what comes back is SPI fill, and it differs between FTE7001 units:
+	 * six 0xf8 bytes (the XOR byte that ended the preceding 0x20 reply) on
+	 * one, six zero bytes on another.  The caller discards the value and
+	 * requires a valid 0x20 frame next, so only the secure transport has
+	 * to succeed here. */
 	header->command = cpu_to_le32(FP_QSEE_SPI_READ);
 	header->data_len = 0;
 	header->response_len = cpu_to_le32(6);
 	ret = fp_send_request(sizeof(*header));
 	if (ret)
 		return ret;
-	if (fp_rsp_len == sizeof(*header) + 6 && raw[0] == 0xf8 &&
-		raw[1] == 0xf8 && raw[2] == 0xf8 && raw[3] == 0xf8 &&
-		raw[4] == 0xf8 && raw[5] == 0xf8) {
-		*result = raw[0];
-		fp_dbg("accepted opaque 0x89 response byte %#x\n", *result);
-		return 0;
-	}
-	/* Also accept a normal framed one-byte response if firmware supplies it. */
-	if (fp_rsp_len == sizeof(*header) + 6 && raw[0] == FP_SENSOR_MARKER &&
+	/* Use the data byte of a normal framed one-byte response if the
+	 * firmware supplies one. */
+	if (raw[0] == FP_SENSOR_MARKER &&
 		(((size_t)raw[1] << 8) | raw[2]) == 2 && raw[3] == FP_SENSOR_OK &&
 		fp_xor8(raw + 1, 4) == raw[5]) {
 		data = raw + 4;
 		*result = data[0];
 		return 0;
 	}
-	fp_dbg_dump("fpcmd: invalid 0x89 response: ", fp_rsp, fp_rsp_len);
-	return -EPROTO;
+	*result = raw[0];
+	fp_dbg_dump("fpcmd: opaque 0x89 response: ", raw, 6);
+	return 0;
 }
 
 static int fp_read_register(u8 reg, size_t count, u8 *result)
@@ -451,13 +451,17 @@ static int fp_init_sleep_mode(void)
 		if (!ret && status[0] == 0xa5 && status[1] == 0x5a)
 			break;
 	}
-	if (attempt == 50)
-		return ret ? ret : -ETIMEDOUT;
+	if (attempt == 50) {
+		if (ret)
+			return ret;
+		pr_err("fpcmd: sensor not ready after the sleep-mode writes: %2phN\n",
+		       status);
+		return -ETIMEDOUT;
+	}
 
 	/* Windows ff_sc_ReadInfo_Indirectly retries the complete 0x89 write/read
-	 * transaction up to three times.  The sensor can return a transient raw
-	 * 0xf8 byte sequence immediately after the mode writes; do not turn that
-	 * first response into a permanent protocol failure. */
+	 * transaction up to three times; here only a failed secure transport
+	 * leads to a retry. */
 	ret = -EIO;
 	for (attempt = 0; attempt < 3; attempt++) {
 		ret = fp_build_write(0x89, indirect_payload,
@@ -477,8 +481,11 @@ static int fp_init_sleep_mode(void)
 	ret = fp_read_register(0x20, sizeof(status), status);
 	if (ret)
 		return ret;
-	if (status[0] != 0xa5 || status[1] != 0x5a)
+	if (status[0] != 0xa5 || status[1] != 0x5a) {
+		pr_err("fpcmd: sensor not ready after the 0x89 read: %2phN\n",
+		       status);
 		return -EIO;
+	}
 	return 0;
 }
 
