@@ -8650,7 +8650,8 @@ static int ath11k_wmi_tlv_wow_wakeup_host_parse(struct ath11k_base *ab,
 
 static void ath11k_wmi_event_wow_wakeup_host(struct ath11k_base *ab, struct sk_buff *skb)
 {
-	struct wmi_wow_ev_arg ev = { };
+	/* An event without WMI_TAG_WOW_EVENT_INFO gives no reason. */
+	struct wmi_wow_ev_arg ev = { .wake_reason = WOW_REASON_UNSPECIFIED };
 	int ret;
 
 	ret = ath11k_wmi_tlv_iter(ab, skb->data, skb->len,
@@ -8662,6 +8663,16 @@ static void ath11k_wmi_event_wow_wakeup_host(struct ath11k_base *ab, struct sk_b
 	}
 
 	ath11k_dbg(ab, ATH11K_DBG_WMI, "event wow wakeup host");
+
+	/*
+	 * The firmware woke the system for something it received, a packet
+	 * that matched a wake pattern for one. Nothing holds the system awake
+	 * after the resume, so it can suspend again before the process that
+	 * owns the packet has read it. Give that process a moment. An
+	 * unspecified reason is the answer to a wakeup the host started.
+	 */
+	if (ev.wake_reason != WOW_REASON_UNSPECIFIED)
+		pm_wakeup_ws_event(ab->wow_ws, READ_ONCE(ath11k_wow_wakeup_ms), false);
 
 	complete(&ab->wow.wakeup_completed);
 }
