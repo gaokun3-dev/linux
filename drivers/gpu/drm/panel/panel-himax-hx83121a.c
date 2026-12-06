@@ -55,6 +55,8 @@ struct himax {
 	u8 cabc_mode;
 	/* Between prepare and unprepare, when DCS commands reach the panel */
 	bool powered;
+	/* Left lit by the firmware, until the first prepare: himax_keep_fw_panel() */
+	bool fw_lit;
 };
 
 struct panel_desc {
@@ -120,10 +122,18 @@ static int himax_prepare(struct drm_panel *panel)
 	struct drm_dsc_picture_parameter_set pps;
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(himax_supplies),
-				    ctx->supplies);
-	if (ret < 0)
-		return ret;
+	/*
+	 * The panel the firmware left lit is started from scratch as well:
+	 * the supplies it holds become the prepared ones.
+	 */
+	if (ctx->fw_lit) {
+		ctx->fw_lit = false;
+	} else {
+		ret = regulator_bulk_enable(ARRAY_SIZE(himax_supplies),
+					    ctx->supplies);
+		if (ret < 0)
+			return ret;
+	}
 
 	himax_reset(ctx);
 
@@ -799,6 +809,73 @@ static const struct panel_desc *himax_detect_panel(struct device *dev,
 	return &boe_ppc357db1_4_desc;
 }
 
+/*
+ * The firmware may leave the panel initialised, out of reset and lit, and the
+ * DSI host keep its link running until the first prepare.  Keep the panel lit
+ * until then: hold its supplies and backlight supply, which would otherwise be
+ * switched off as unused.  Otherwise put it in reset, as the firmware's state
+ * is unknown.
+ */
+static void himax_keep_fw_panel(struct himax *ctx)
+{
+	struct device *dev = &ctx->dsi[0]->dev;
+	int ret;
+
+	if (!ctx->dsi[0]->host->firmware_display_kept ||
+	    (ctx->dsi[1] && !ctx->dsi[1]->host->firmware_display_kept))
+		goto reset;
+
+	/* left in reset, or the line cannot be driven out of it */
+	if (gpiod_get_value_cansleep(ctx->reset_gpio) != 0 ||
+	    gpiod_direction_output(ctx->reset_gpio, 0))
+		goto reset;
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(himax_supplies), ctx->supplies);
+	if (ret)
+		goto reset;
+
+	if (ctx->bl_supply) {
+		/* against himax_bl_update_status(): it may have enabled it */
+		guard(mutex)(&ctx->backlight->update_lock);
+
+		if (!ctx->backlight_enabled) {
+			ret = regulator_enable(ctx->bl_supply);
+			if (ret) {
+				regulator_bulk_disable(ARRAY_SIZE(himax_supplies),
+						       ctx->supplies);
+				goto reset;
+			}
+			ctx->backlight_enabled = true;
+		}
+	}
+
+	ctx->fw_lit = true;
+	dev_info(dev, "keeping the panel the firmware left lit\n");
+	return;
+
+reset:
+	gpiod_direction_output(ctx->reset_gpio, 1);
+}
+
+/* Undo himax_keep_fw_panel() when the probe fails after it */
+static void himax_drop_fw_panel(struct himax *ctx)
+{
+	if (!ctx->fw_lit)
+		return;
+
+	ctx->fw_lit = false;
+	if (ctx->bl_supply) {
+		guard(mutex)(&ctx->backlight->update_lock);
+
+		if (ctx->backlight_enabled) {
+			regulator_disable(ctx->bl_supply);
+			ctx->backlight_enabled = false;
+		}
+	}
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	regulator_bulk_disable(ARRAY_SIZE(himax_supplies), ctx->supplies);
+}
+
 static int himax_probe(struct mipi_dsi_device *dsi)
 {
 	struct mipi_dsi_device_info dsi_info = {"dsi-secondary", 0, NULL};
@@ -826,7 +903,10 @@ static int himax_probe(struct mipi_dsi_device *dsi)
 	if (ret < 0)
 		return ret;
 
-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	/* Left as the firmware set it if it may be kept: himax_keep_fw_panel() */
+	ctx->reset_gpio = devm_gpiod_get(dev, "reset",
+					 dsi->host->firmware_display_kept ?
+					 GPIOD_ASIS : GPIOD_OUT_HIGH);
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "Failed to get reset-gpios\n");
@@ -897,6 +977,9 @@ static int himax_probe(struct mipi_dsi_device *dsi)
 			return dev_err_probe(dev, ret, "Failed to get backlight\n");
 	}
 
+	/* Before attaching: the host may bind and prepare the panel at once */
+	himax_keep_fw_panel(ctx);
+
 	drm_panel_add(&ctx->panel);
 
 	for (i = 0; i < num_dsi; i++) {
@@ -907,6 +990,7 @@ static int himax_probe(struct mipi_dsi_device *dsi)
 		ret = devm_mipi_dsi_attach(dev, ctx->dsi[i]);
 		if (ret < 0) {
 			drm_panel_remove(&ctx->panel);
+			himax_drop_fw_panel(ctx);
 			return dev_err_probe(dev, ret,
 					     "Failed to attach to DSI host\n");
 		}
@@ -922,6 +1006,7 @@ static void himax_remove(struct mipi_dsi_device *dsi)
 	if (ctx->backlight)
 		sysfs_remove_group(&ctx->backlight->dev.kobj, &himax_bl_group);
 	drm_panel_remove(&ctx->panel);
+	himax_drop_fw_panel(ctx);
 }
 
 /* Model name: BOE PPC357DB1-4 */
