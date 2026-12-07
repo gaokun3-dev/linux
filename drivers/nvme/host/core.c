@@ -5413,6 +5413,12 @@ void nvme_mark_namespaces_dead(struct nvme_ctrl *ctrl)
 	struct nvme_ns *ns;
 	int srcu_idx;
 
+	/*
+	 * This is the only NVMe device in the machine and everything runs from
+	 * it. Nothing restarts the system once its disk is gone.
+	 */
+	panic("%s: disk lost\n", dev_name(ctrl->device));
+
 	srcu_idx = srcu_read_lock(&ctrl->srcu);
 	list_for_each_entry_srcu(ns, &ctrl->namespaces, list,
 				 srcu_read_lock_held(&ctrl->srcu))
