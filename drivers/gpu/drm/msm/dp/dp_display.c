@@ -1339,6 +1339,12 @@ static int msm_dp_pm_runtime_resume(struct device *dev)
 	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
 
 	/*
+	 * Before this controller is set up: ending the handoff of the display
+	 * the firmware left lit resets the display core.
+	 */
+	msm_handoff_end();
+
+	/*
 	 * for eDP, host cotroller, HPD block and PHY are enabled here
 	 * but with HPD irq disabled
 	 *

@@ -98,6 +98,12 @@ struct msm_kms_funcs {
 	void (*complete_commit)(struct msm_kms *kms, unsigned crtc_mask);
 
 	/*
+	 * Stop the pipeline the firmware left running, reset the display
+	 * core and drop what was held for it: see msm_handoff_end().
+	 */
+	void (*handoff_end)(struct msm_kms *kms);
+
+	/*
 	 * Format handling:
 	 */
 
