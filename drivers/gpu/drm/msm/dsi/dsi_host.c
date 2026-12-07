@@ -186,6 +186,7 @@ struct msm_dsi_host {
 	bool registered;
 	bool power_on;
 	bool enabled;
+	bool handoff_held;	/* the link the firmware left on is held */
 	int irq;
 };
 
@@ -2493,6 +2494,57 @@ static void msm_dsi_sfpb_config(struct msm_dsi_host *msm_host, bool enable)
 	regmap_update_bits(msm_host->sfpb, REG_SFPB_GPREG,
 			SFPB_GPREG_MASTER_PORT_EN__MASK,
 			SFPB_GPREG_MASTER_PORT_EN(en));
+}
+
+/*
+ * Keep the link the firmware left running for the display it lit, until the
+ * handoff ends (msm_dsi_host_handoff_release()).  Nothing else in Linux holds
+ * its supplies and clocks before then.
+ */
+void msm_dsi_host_handoff_hold(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	int ret;
+
+	if (msm_host->handoff_held)
+		return;
+
+	ret = regulator_bulk_enable(cfg_hnd->cfg->num_regulators,
+				    msm_host->supplies);
+	if (ret)
+		goto fail;
+
+	pm_runtime_get_sync(&msm_host->pdev->dev);
+	ret = cfg_hnd->ops->link_clk_enable(msm_host);
+	if (ret) {
+		pm_runtime_put(&msm_host->pdev->dev);
+		regulator_bulk_disable(cfg_hnd->cfg->num_regulators,
+				       msm_host->supplies);
+		goto fail;
+	}
+
+	msm_host->handoff_held = true;
+	return;
+
+fail:
+	DRM_DEV_ERROR(&msm_host->pdev->dev,
+		      "cannot hold the link the firmware left on: %d\n", ret);
+}
+
+void msm_dsi_host_handoff_release(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+
+	if (!msm_host->handoff_held)
+		return;
+
+	cfg_hnd->ops->link_clk_disable(msm_host);
+	pm_runtime_put(&msm_host->pdev->dev);
+	regulator_bulk_disable(cfg_hnd->cfg->num_regulators,
+			       msm_host->supplies);
+	msm_host->handoff_held = false;
 }
 
 int msm_dsi_host_power_on(struct mipi_dsi_host *host,
