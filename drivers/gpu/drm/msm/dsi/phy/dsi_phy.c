@@ -610,6 +610,11 @@ static int dsi_phy_get_id(struct msm_dsi_phy *phy)
 	return -EINVAL;
 }
 
+static void dsi_phy_handoff_end_action(void *phy)
+{
+	msm_dsi_phy_handoff_end(phy);
+}
+
 static int dsi_phy_driver_probe(struct platform_device *pdev)
 {
 	struct msm_dsi_phy *phy;
@@ -707,6 +712,29 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "Failed to register clk provider\n");
 
+	/* keep the PHY the firmware left on powered, see msm_dsi_phy_handoff_end() */
+	if (phy->handoff) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (!ret) {
+			ret = regulator_bulk_enable(phy->cfg->num_regulators,
+						    phy->supplies);
+			if (ret)
+				pm_runtime_put(dev);
+		}
+		if (ret) {
+			dev_warn(dev, "cannot keep the PHY the firmware left on: %d\n",
+				 ret);
+			msm_dsi_phy_handoff_end(phy);
+		} else {
+			phy->handoff_held = true;
+			/* unbound before the handoff ends */
+			ret = devm_add_action_or_reset(dev, dsi_phy_handoff_end_action,
+						       phy);
+			if (ret)
+				return ret;
+		}
+	}
+
 	return 0;
 }
 
@@ -794,6 +822,28 @@ reg_en_fail:
 	pm_runtime_put(dev);
 res_en_fail:
 	return ret;
+}
+
+bool msm_dsi_phy_in_handoff(struct msm_dsi_phy *phy)
+{
+	return phy && phy->handoff;
+}
+
+/* Hand the PHY the firmware left on to the normal enable and disable flow. */
+void msm_dsi_phy_handoff_end(struct msm_dsi_phy *phy)
+{
+	if (!phy || !phy->handoff)
+		return;
+
+	if (phy->cfg->ops.handoff_end)
+		phy->cfg->ops.handoff_end(phy);
+	phy->handoff = false;
+
+	if (phy->handoff_held) {
+		regulator_bulk_disable(phy->cfg->num_regulators, phy->supplies);
+		pm_runtime_put(&phy->pdev->dev);
+		phy->handoff_held = false;
+	}
 }
 
 void msm_dsi_phy_disable(struct msm_dsi_phy *phy)
