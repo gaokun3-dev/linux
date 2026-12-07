@@ -243,10 +243,22 @@ static void msm_mdss_6x_setup_ubwc(struct msm_mdss *msm_mdss)
 	 (((minor) & 0xfff) << 16) |	\
 	 ((step) & 0xffff))
 
+static void msm_mdss_setup_ubwc(struct msm_mdss *msm_mdss)
+{
+	u32 hw_rev = readl_relaxed(msm_mdss->mmio + REG_MDSS_HW_VERSION);
+
+	if (hw_rev >= MDSS_HW_VER(6, 0, 0))
+		msm_mdss_6x_setup_ubwc(msm_mdss);
+	else if (hw_rev >= MDSS_HW_VER(5, 0, 0))
+		msm_mdss_5x_setup_ubwc(msm_mdss);
+	else if (hw_rev >= MDSS_HW_VER(4, 0, 0))
+		msm_mdss_4x_setup_ubwc(msm_mdss);
+	/* else UBWC 1.0 or none, no params to program */
+}
+
 static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 {
 	int ret, i;
-	u32 hw_rev;
 
 	/*
 	 * Several components have AXI clocks that can only be turned on if
@@ -280,15 +292,7 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 	if (msm_mdss->is_mdp5 || !msm_mdss->mdss_data)
 		return 0;
 
-	hw_rev = readl_relaxed(msm_mdss->mmio + REG_MDSS_HW_VERSION);
-
-	if (hw_rev >= MDSS_HW_VER(6, 0, 0))
-		msm_mdss_6x_setup_ubwc(msm_mdss);
-	else if (hw_rev >= MDSS_HW_VER(5, 0, 0))
-		msm_mdss_5x_setup_ubwc(msm_mdss);
-	else if (hw_rev >= MDSS_HW_VER(4, 0, 0))
-		msm_mdss_4x_setup_ubwc(msm_mdss);
-	/* else UBWC 1.0 or none, no params to program */
+	msm_mdss_setup_ubwc(msm_mdss);
 
 	return ret;
 }
@@ -348,6 +352,19 @@ static int msm_mdss_reset(struct device *dev)
 }
 
 /*
+ * The display the firmware left lit is not kept after all: do the core reset
+ * skipped at probe.  MDSS is runtime-active by then, so redo its setup.
+ */
+void msm_mdss_handoff_reset(struct device *dev)
+{
+	struct msm_mdss *msm_mdss = dev_get_drvdata(dev);
+
+	msm_mdss_reset(dev);
+	if (!msm_mdss->is_mdp5 && msm_mdss->mdss_data)
+		msm_mdss_setup_ubwc(msm_mdss);
+}
+
+/*
  * MDP5 MDSS uses at most three specified clocks.
  */
 #define MDP5_MDSS_NUM_CLOCKS 3
@@ -385,9 +402,22 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 	int ret;
 	int irq;
 
-	ret = msm_mdss_reset(&pdev->dev);
-	if (ret)
-		return ERR_PTR(ret);
+	if (!is_mdp5 && msm_handoff_allowed(&pdev->dev)) {
+		/*
+		 * The firmware may have left the display lit: keep its pipeline
+		 * running for now.  The DPU looks for it at init, and does this
+		 * reset itself if there is none (dpu_kms_handoff_abandon()).
+		 */
+		msm_handoff.mdss_dev = &pdev->dev;
+		msm_handoff.candidate = true;
+		ret = msm_handoff_hold_dpu_clocks(&pdev->dev);
+		if (ret)
+			return ERR_PTR(ret);
+	} else {
+		ret = msm_mdss_reset(&pdev->dev);
+		if (ret)
+			return ERR_PTR(ret);
+	}
 
 	msm_mdss = devm_kzalloc_obj(&pdev->dev, *msm_mdss);
 	if (!msm_mdss)
@@ -516,6 +546,12 @@ static void mdss_remove(struct platform_device *pdev)
 	struct msm_mdss *mdss = platform_get_drvdata(pdev);
 
 	of_platform_depopulate(&pdev->dev);
+
+	/* the DPU never took the firmware pipeline over */
+	if (msm_handoff_owns(&pdev->dev)) {
+		msm_handoff_release_dpu_clocks();
+		msm_handoff.candidate = false;
+	}
 
 	msm_mdss_destroy(mdss);
 }
