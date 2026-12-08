@@ -120,6 +120,12 @@ static int himax_prepare(struct drm_panel *panel)
 	struct drm_dsc_picture_parameter_set pps;
 	int ret;
 
+	/*
+	 * Off until enable, also when the firmware left it on, or a brightness
+	 * write turned it on before the first prepare.
+	 */
+	backlight_disable(ctx->backlight);
+
 	ret = regulator_bulk_enable(ARRAY_SIZE(himax_supplies),
 				    ctx->supplies);
 	if (ret < 0)
@@ -146,10 +152,6 @@ static int himax_prepare(struct drm_panel *panel)
 		mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
 		mipi_dsi_compression_mode_multi(&dsi_ctx, true);
 	}
-
-	ret = backlight_enable(ctx->backlight);
-	if (ret)
-		return ret;
 
 	/*
 	 * Only now: a failed prepare is not followed by unprepare, which
@@ -189,22 +191,54 @@ static int himax_unprepare(struct drm_panel *panel)
 	scoped_guard(mutex, &ctx->cabc_lock)
 		ctx->powered = false;
 
-	/*
-	 * Undo the backlight_enable() of prepare. With the backlight blanked,
-	 * update_status() releases bl_supply. Userspace keeps the brightness
-	 * when the display turns off, so it would otherwise stay enabled until
-	 * the next system suspend.
-	 */
-	ret = backlight_disable(ctx->backlight);
-	if (ret)
-		dev_err(dev, "failed to disable backlight: %d\n", ret);
-
 	ret = himax_off(&dsi_ctx);
 	if (ret < 0)
 		dev_err(dev, "panel failed to off: %d\n", ret);
 
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(himax_supplies), ctx->supplies);
+
+	return 0;
+}
+
+/*
+ * Lit without video, the panel shows garbage: switch the backlight on once
+ * the encoder is enabled, just before its first frame, and off before the
+ * encoder stops the video stream.  Errors are only logged: drm_panel keeps
+ * enable and disable paired only when both succeed.
+ */
+static int himax_enable(struct drm_panel *panel)
+{
+	struct himax *ctx = to_himax(panel);
+	bool powered;
+	int ret;
+
+	/* enable follows a failed prepare too */
+	scoped_guard(mutex, &ctx->cabc_lock)
+		powered = ctx->powered;
+	if (!powered)
+		return 0;
+
+	ret = backlight_enable(ctx->backlight);
+	if (ret)
+		dev_err(panel->dev, "failed to enable backlight: %d\n", ret);
+
+	return 0;
+}
+
+/*
+ * With the backlight blanked, update_status() releases bl_supply. Userspace
+ * keeps the brightness when the display turns off, so it would otherwise stay
+ * enabled until the next system suspend.
+ */
+static int himax_disable(struct drm_panel *panel)
+{
+	struct himax *ctx = to_himax(panel);
+	int ret;
+
+	ret = backlight_disable(ctx->backlight);
+	if (ret)
+		dev_err(panel->dev, "failed to disable backlight: %d\n", ret);
 
 	return 0;
 }
@@ -256,6 +290,8 @@ static enum drm_panel_orientation himax_get_orientation(struct drm_panel *panel)
 
 static const struct drm_panel_funcs himax_panel_funcs = {
 	.prepare = himax_prepare,
+	.enable = himax_enable,
+	.disable = himax_disable,
 	.unprepare = himax_unprepare,
 	.get_modes = himax_get_modes,
 	.get_orientation = himax_get_orientation,
