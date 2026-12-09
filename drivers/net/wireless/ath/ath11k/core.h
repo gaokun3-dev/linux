@@ -717,6 +717,8 @@ struct ath11k {
 	u32 chan_tx_pwr;
 	u32 num_stations;
 	u32 max_num_stations;
+	/* held while num_stations is not 0, see ath11k_mac_inc_num_stations() */
+	struct wakeup_source *ap_ws;
 	/* To synchronize concurrent synchronous mac80211 callback operations,
 	 * concurrent debugfs configuration and concurrent FW statistics events.
 	 */
