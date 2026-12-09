@@ -910,6 +910,7 @@ void ath11k_mac_peer_cleanup_all(struct ath11k *ar)
 
 	ar->num_peers = 0;
 	ar->num_stations = 0;
+	__pm_relax(ar->ap_ws);
 }
 
 static inline int ath11k_mac_vdev_setup_sync(struct ath11k *ar)
@@ -5247,6 +5248,18 @@ static int ath11k_mac_inc_num_stations(struct ath11k_vif *arvif,
 	ar->num_stations++;
 	arvif->num_stations++;
 
+	/*
+	 * Android expects a hotspot to keep serving its clients while the
+	 * screen is off, and only an awake host can: it routes their
+	 * traffic, WoW has no wakeup for data from the clients of an access
+	 * point, and the firmware has crashed in WoW with clients associated.
+	 * Stations of a station interface are not counted (no TDLS support),
+	 * so these are the clients of access points and P2P group owners,
+	 * and mesh peers.
+	 */
+	if (ar->num_stations == 1)
+		__pm_stay_awake(ar->ap_ws);
+
 	return 0;
 }
 
@@ -5262,6 +5275,9 @@ static void ath11k_mac_dec_num_stations(struct ath11k_vif *arvif,
 
 	ar->num_stations--;
 	arvif->num_stations--;
+
+	if (!ar->num_stations)
+		__pm_relax(ar->ap_ws);
 }
 
 static u32 ath11k_mac_ieee80211_sta_bw_to_wmi(struct ath11k *ar,
@@ -6759,6 +6775,7 @@ static int ath11k_mac_op_start(struct ieee80211_hw *hw)
 	ar->num_created_vdevs = 0;
 	ar->num_peers = 0;
 	ar->num_stations = 0;
+	__pm_relax(ar->ap_ws);
 	ar->allocated_vdev_map = 0;
 
 	/* Configure monitor status ring with default rx_filter to get rx status
@@ -10901,6 +10918,9 @@ int ath11k_mac_allocate(struct ath11k_base *ab)
 		init_completion(&ar->completed_11d_scan);
 
 		ath11k_fw_stats_init(ar);
+
+		/* Without it clients just don't keep the system awake. */
+		ar->ap_ws = wakeup_source_register(ab->dev, "ath11k_ap");
 	}
 
 	return 0;
@@ -10924,6 +10944,7 @@ void ath11k_mac_destroy(struct ath11k_base *ab)
 			continue;
 
 		ath11k_fw_stats_free(&ar->fw_stats);
+		wakeup_source_unregister(ar->ap_ws);
 		ieee80211_free_hw(ar->hw);
 		pdev->ar = NULL;
 	}

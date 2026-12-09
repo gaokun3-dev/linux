@@ -2630,6 +2630,24 @@ static void ath11k_core_restart(struct work_struct *work)
 }
 
 /*
+ * Without a reset the firmware stays down and serves no clients, so they
+ * must not keep the system awake either (see ath11k_mac_inc_num_stations()).
+ * A reset that is put off adds them again in its reconfig; once recovery
+ * gives up, the next suspend powers the device down.
+ */
+static void ath11k_core_relax_ap(struct ath11k_base *ab)
+{
+	struct ath11k *ar;
+	int i;
+
+	for (i = 0; i < ab->num_radios; i++) {
+		ar = ab->pdevs[i].ar;
+		if (ar)
+			__pm_relax(ar->ap_ws);
+	}
+}
+
+/*
  * Each reset reloads the firmware and keeps the system awake, so firmware that
  * keeps crashing must not be reset for as long as it does. Past the first few
  * resets of a crash loop, put the reset off, with the crash pending and the
@@ -2651,6 +2669,7 @@ static bool ath11k_core_reset_allowed(struct ath11k_base *ab)
 			   ab->reset_loop);
 		ab->reset_time = now;
 		__pm_relax(ab->recovery_ws);
+		ath11k_core_relax_ap(ab);
 		return false;
 	}
 
@@ -2663,6 +2682,7 @@ static bool ath11k_core_reset_allowed(struct ath11k_base *ab)
 				    ab->reset_loop, hold);
 			set_bit(ATH11K_FLAG_CRASH_PENDING, &ab->dev_flags);
 			__pm_relax(ab->recovery_ws);
+			ath11k_core_relax_ap(ab);
 			queue_delayed_work(ab->workqueue_aux, &ab->reset_retry_work,
 					   secs_to_jiffies(hold));
 			return false;
