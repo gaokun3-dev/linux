@@ -744,6 +744,22 @@ static bool ath11k_wow_rings_ready(struct ath11k_base *ab)
 	return ready;
 }
 
+/* An access point is up: not a P2P group owner or a mesh point. */
+static bool ath11k_wow_ap_up(struct ath11k *ar)
+{
+	struct ath11k_vif *arvif;
+
+	lockdep_assert_held(&ar->conf_mutex);
+
+	list_for_each_entry(arvif, &ar->arvifs, list) {
+		if (arvif->vdev_type == WMI_VDEV_TYPE_AP &&
+		    arvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE && arvif->is_up)
+			return true;
+	}
+
+	return false;
+}
+
 int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 			  struct cfg80211_wowlan *wowlan)
 {
@@ -859,6 +875,20 @@ exit:
 		ath11k_warn(ar->ab, "firmware crashed, suspending to restart it on resume\n");
 		ath11k_wow_suspend_crashed(ar);
 		ret = 0;
+	}
+
+	if (ret && declined && ath11k_wow_ap_up(ar)) {
+		/*
+		 * Disconnecting stops the access points, and Android doesn't
+		 * start a hotspot again by itself. Fail the suspend however
+		 * often the firmware declines while one is up. P2P groups are
+		 * left to the fallback below: their apps learn when a group
+		 * goes away, and no idle timeout ends an empty one.
+		 */
+		ath11k_warn(ar->ab, "firmware declined wow with an access point up, failing the suspend\n");
+		ath11k_wow_undo_setup(ar);
+		mutex_unlock(&ar->conf_mutex);
+		return -EBUSY;
 	}
 
 	if (ret && declined && ++ar->wow.declined <= ATH11K_WOW_DECLINED_MAX) {
