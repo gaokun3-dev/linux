@@ -144,6 +144,13 @@ static const struct platform_inst_fw_cap inst_fw_cap_sm8250_enc[] = {
 		.set = iris_set_header_mode_gen1,
 	},
 	{
+		.cap_id = PREPEND_SPSPPS_TO_IDR,
+		.min = 0,
+		.max = 1,
+		.step_or_mask = 1,
+		.value = 0,
+	},
+	{
 		.cap_id = BITRATE,
 		.min = BITRATE_MIN,
 		.max = BITRATE_MAX,
@@ -598,6 +605,13 @@ static const struct platform_inst_fw_cap inst_fw_cap_gen1_ar50lt_enc[] = {
 		.hfi_id = HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER,
 		.flags = CAP_FLAG_OUTPUT_PORT | CAP_FLAG_MENU,
 		.set = iris_set_header_mode_gen1,
+	},
+	{
+		.cap_id = PREPEND_SPSPPS_TO_IDR,
+		.min = 0,
+		.max = 1,
+		.step_or_mask = 1,
+		.value = 0,
 	},
 	{
 		.cap_id = BITRATE,
