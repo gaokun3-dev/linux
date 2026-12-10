@@ -18,7 +18,9 @@
 #include <linux/i2c-of-prober.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/units.h>
 
@@ -47,6 +49,7 @@ struct gaokun3_cam_connector {
 
 struct gaokun3_cam_ctx {
 	const struct gaokun3_cam_connector *conn;
+	struct device *cci_dev;
 	struct regulator *supplies[GAOKUN3_CAM_NUM_SUPPLIES];
 	struct clk *mclk;
 	struct gpio_desc *reset;
@@ -86,6 +89,7 @@ static void gaokun3_cam_power_off(struct gaokun3_cam_ctx *ctx)
 	usleep_range(1000, 1500);
 
 	clk_disable_unprepare(ctx->mclk);
+	pm_runtime_put_autosuspend(ctx->cci_dev);
 
 	for (i = GAOKUN3_CAM_NUM_SUPPLIES; i-- > 0;)
 		regulator_disable(ctx->supplies[i]);
@@ -129,17 +133,29 @@ static int gaokun3_cam_power_on(struct device *dev, struct gaokun3_cam_ctx *ctx)
 		usleep_range(2000, 2500);
 	}
 
+	/*
+	 * MCLK runs only while TITAN_TOP_GDSC is on, and nothing ties the
+	 * clock to the GDSC. The CCI controller of this bus is in that power
+	 * domain: keep it runtime-resumed while MCLK is on, or the clock
+	 * enable times out once CCI has autosuspended.
+	 */
+	ret = pm_runtime_resume_and_get(ctx->cci_dev);
+	if (ret) {
+		dev_err_probe(dev, ret, "%s: cannot resume CCI\n", conn->name);
+		goto disable_supplies;
+	}
+
 	ret = clk_set_rate(ctx->mclk, conn->mclk_rate);
 	if (ret) {
 		dev_err_probe(dev, ret, "%s: cannot set MCLK to %lu Hz\n",
 			      conn->name, conn->mclk_rate);
-		goto disable_supplies;
+		goto put_cci;
 	}
 
 	ret = clk_prepare_enable(ctx->mclk);
 	if (ret) {
 		dev_err_probe(dev, ret, "%s: cannot enable MCLK\n", conn->name);
-		goto disable_supplies;
+		goto put_cci;
 	}
 	usleep_range(1000, 1500);
 
@@ -150,6 +166,8 @@ static int gaokun3_cam_power_on(struct device *dev, struct gaokun3_cam_ctx *ctx)
 
 	return 0;
 
+put_cci:
+	pm_runtime_put_autosuspend(ctx->cci_dev);
 disable_supplies:
 	while (i--)
 		regulator_disable(ctx->supplies[i]);
@@ -174,6 +192,9 @@ static void gaokun3_cam_put(struct gaokun3_cam_ctx *ctx)
 		regulator_put(ctx->supplies[i]);
 		ctx->supplies[i] = NULL;
 	}
+
+	put_device(ctx->cci_dev);
+	ctx->cci_dev = NULL;
 }
 
 static int gaokun3_cam_get(struct device *dev, struct device_node *node,
@@ -223,6 +244,14 @@ static int gaokun3_cam_enable(struct device *dev, struct device_node *bus_node,
 		return dev_err_probe(dev, -ENODEV, "%s: no %s node under %pOF\n",
 				     ctx->conn->name, ctx->conn->compatible,
 				     bus_node);
+
+	struct device_node *cci_node __free(device_node) =
+		of_get_parent(bus_node);
+	struct platform_device *cci_pdev =
+		cci_node ? of_find_device_by_node(cci_node) : NULL;
+	if (!cci_pdev)
+		return -EPROBE_DEFER;
+	ctx->cci_dev = &cci_pdev->dev;
 
 	ret = gaokun3_cam_get(dev, node, ctx);
 	if (!ret)
