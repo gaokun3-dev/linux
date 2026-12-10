@@ -69,7 +69,11 @@
 
 #define HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS		0x202001
 
+#define HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER		0x1203005
 #define HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS		0x120300e
+
+#define HFI_OUTPUT_ORDER_DISPLAY			0x1000001
+#define HFI_OUTPUT_ORDER_DECODE				0x1000002
 #define HFI_PROPERTY_CONFIG_VDEC_ENTROPY		0x1204004
 
 #define HFI_BUFFER_INPUT				0x1
@@ -455,6 +459,16 @@ struct hfi_buffer_requirements {
 struct hfi_bitrate {
 	u32 bitrate;
 	u32 layer_id;
+};
+
+#define HFI_H264_DB_MODE_DISABLE		0x1
+#define HFI_H264_DB_MODE_SKIP_SLICE_BOUNDARY	0x2
+#define HFI_H264_DB_MODE_ALL_BOUNDARY		0x3
+
+struct hfi_h264_db_control {
+	u32 mode;
+	s32 slice_alpha_offset;
+	s32 slice_beta_offset;
 };
 
 #define HFI_H264_CABAC_MODEL_0			0x1
