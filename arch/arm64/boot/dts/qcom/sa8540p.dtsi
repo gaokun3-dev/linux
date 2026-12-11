@@ -167,11 +167,54 @@
 	};
 };
 
+&gmu {
+	/* Only used to announce ACD, see gpu_opp_table */
+	/delete-property/ qcom,qmp;
+};
+
 &gpucc {
 	/* SA8295P and SA8540P doesn't provide gfx.lvl */
 	/delete-property/ power-domains;
 
 	status = "disabled";
+};
+
+&gpu_opp_table {
+	/*
+	 * The ACD levels come from SC8280XP, whose GFX rail is on RPMh. On
+	 * SA8295P and SA8540P it is not (see gpucc), so run without ACD.
+	 */
+	opp-270000000 {
+		/delete-property/ qcom,opp-acd-level;
+	};
+
+	opp-410000000 {
+		/delete-property/ qcom,opp-acd-level;
+	};
+
+	opp-500000000 {
+		/delete-property/ qcom,opp-acd-level;
+	};
+
+	opp-547000000 {
+		/delete-property/ qcom,opp-acd-level;
+	};
+
+	opp-606000000 {
+		/delete-property/ qcom,opp-acd-level;
+	};
+
+	opp-640000000 {
+		/delete-property/ qcom,opp-acd-level;
+	};
+
+	opp-655000000 {
+		/delete-property/ qcom,opp-acd-level;
+	};
+
+	opp-690000000 {
+		/delete-property/ qcom,opp-acd-level;
+	};
 };
 
 &gpu_smmu {
