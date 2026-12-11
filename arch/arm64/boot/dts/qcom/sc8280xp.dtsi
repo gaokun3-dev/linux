@@ -3424,54 +3424,62 @@
 			};
 
 			gpu_opp_table: opp-table {
-				compatible = "operating-points-v2";
+				compatible = "operating-points-v2-adreno", "operating-points-v2";
 
 				opp-270000000 {
 					opp-hz = /bits/ 64 <270000000>;
 					opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
 					opp-peak-kBps = <1804000>;
+					qcom,opp-acd-level = <0x882f5ffd>;
 				};
 
 				opp-410000000 {
 					opp-hz = /bits/ 64 <410000000>;
 					opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
 					opp-peak-kBps = <6220000>;
+					qcom,opp-acd-level = <0x882f5ffd>;
 				};
 
 				opp-500000000 {
 					opp-hz = /bits/ 64 <500000000>;
 					opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
 					opp-peak-kBps = <6220000>;
+					qcom,opp-acd-level = <0x882e5ffd>;
 				};
 
 				opp-547000000 {
 					opp-hz = /bits/ 64 <547000000>;
 					opp-level = <RPMH_REGULATOR_LEVEL_SVS_L2>;
 					opp-peak-kBps = <6220000>;
+					qcom,opp-acd-level = <0x882e5ffd>;
 				};
 
 				opp-606000000 {
 					opp-hz = /bits/ 64 <606000000>;
 					opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
 					opp-peak-kBps = <10944000>;
+					qcom,opp-acd-level = <0x882e5ffd>;
 				};
 
 				opp-640000000 {
 					opp-hz = /bits/ 64 <640000000>;
 					opp-level = <RPMH_REGULATOR_LEVEL_NOM_L1>;
 					opp-peak-kBps = <10944000>;
+					qcom,opp-acd-level = <0x882c5ffd>;
 				};
 
 				opp-655000000 {
 					opp-hz = /bits/ 64 <655000000>;
 					opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
 					opp-peak-kBps = <10944000>;
+					qcom,opp-acd-level = <0x882c5ffd>;
 				};
 
 				opp-690000000 {
 					opp-hz = /bits/ 64 <690000000>;
 					opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
 					opp-peak-kBps = <10944000>;
+					qcom,opp-acd-level = <0x882c5ffd>;
 				};
 			};
 		};
@@ -3504,6 +3512,7 @@
 			power-domain-names = "cx",
 					     "gx";
 			iommus = <&gpu_smmu 5 0xc00>;
+			qcom,qmp = <&aoss_qmp>;
 			operating-points-v2 = <&gmu_opp_table>;
 
 			gmu_opp_table: opp-table {
