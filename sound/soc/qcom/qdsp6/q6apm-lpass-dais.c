@@ -200,6 +200,26 @@ static void q6apm_lpass_dai_shutdown(struct snd_pcm_substream *substream, struct
 	}
 }
 
+/*
+ * Stop DisplayPort graphs at hw_free: the codec's shutdown, which runs before
+ * this DAI's, turns the DP controller's audio engine off, and the DSP must stop
+ * feeding the controller before that happens.
+ */
+static int q6hdmi_hw_free(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+{
+	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
+	int rc;
+
+	if (dai_data->is_port_started[dai->id]) {
+		rc = q6apm_graph_stop(dai_data->graph[dai->id]);
+		dai_data->is_port_started[dai->id] = false;
+		if (rc < 0)
+			dev_err(dai->dev, "failed to stop APM port (%d)\n", rc);
+	}
+
+	return 0;
+}
+
 static int q6apm_lpass_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 				   struct snd_soc_dai *dai)
 {
@@ -428,6 +448,7 @@ static const struct snd_soc_dai_ops q6i2s_ops = {
 
 static const struct snd_soc_dai_ops q6hdmi_ops = {
 	.prepare	= q6apm_lpass_dai_prepare,
+	.hw_free	= q6hdmi_hw_free,
 	.startup	= q6apm_lpass_dai_startup,
 	.shutdown	= q6apm_lpass_dai_shutdown,
 	.hw_params	= q6hdmi_hw_params,
