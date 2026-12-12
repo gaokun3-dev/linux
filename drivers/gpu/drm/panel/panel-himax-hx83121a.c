@@ -230,11 +230,26 @@ static int himax_enable(struct drm_panel *panel)
  * With the backlight blanked, update_status() releases bl_supply. Userspace
  * keeps the brightness when the display turns off, so it would otherwise stay
  * enabled until the next system suspend.
+ *
+ * The backlight takes a while to go dark once switched off, while the encoder
+ * stops the video stream as soon as this returns: turn the display off first,
+ * so that the panel shows black from its next frame on, and wait longer than
+ * a frame at the 60 Hz modes before switching the backlight off.
  */
 static int himax_disable(struct drm_panel *panel)
 {
 	struct himax *ctx = to_himax(panel);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = to_primary_dsi(ctx) };
+	bool powered;
 	int ret;
+
+	/* disable follows a failed prepare too: nothing to send to the panel then */
+	scoped_guard(mutex, &ctx->cabc_lock)
+		powered = ctx->powered;
+	if (powered) {
+		mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+		mipi_dsi_msleep(&dsi_ctx, 20);
+	}
 
 	ret = backlight_disable(ctx->backlight);
 	if (ret)
