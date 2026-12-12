@@ -1508,6 +1508,14 @@ void msm_dp_display_atomic_disable(struct msm_dp *dp)
 	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
 
 	/*
+	 * Let a running audio stream close while the main link still carries
+	 * frames. Once the link is idle, the ADSP on SC8280XP fails to stop a
+	 * DisplayPort stream whose audio engine is still enabled, after waiting
+	 * for about 500 ms.
+	 */
+	msm_dp_display_audio_notify_disable(msm_dp_display);
+
+	/*
 	 * If .atomic_enable() bailed out - link training failure is the common
 	 * case - the mainlink was never brought up and ->power_on stayed false.
 	 * Driving the PUSH_IDLE pattern into a controller that was never
@@ -1556,6 +1564,11 @@ void msm_dp_display_atomic_post_disable(struct msm_dp *dp)
 	if (dp->is_edp)
 		msm_dp_hpd_unplug_handle(msm_dp_display);
 
+	/*
+	 * Normally done in .atomic_disable() already. A stream that started
+	 * after that, on the idle link, must still close before the
+	 * controller is turned off.
+	 */
 	msm_dp_display_audio_notify_disable(msm_dp_display);
 
 	msm_dp_display_disable(msm_dp_display, msm_dp_display->panel);
