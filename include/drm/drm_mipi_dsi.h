@@ -101,11 +101,17 @@ struct mipi_dsi_host_ops {
  * @dev: driver model device node for this DSI host
  * @ops: DSI host operations
  * @list: list management
+ * @firmware_display_kept: set before the host registers when it keeps the
+ *	link the firmware left running for a lit display, at most until its
+ *	peripheral is first prepared.  Until then the peripheral should leave
+ *	its reset line and supplies as the firmware left them; it still has to
+ *	initialise itself fully in that first prepare.
  */
 struct mipi_dsi_host {
 	struct device *dev;
 	const struct mipi_dsi_host_ops *ops;
 	struct list_head list;
+	bool firmware_display_kept;
 };
 
 int mipi_dsi_host_register(struct mipi_dsi_host *host);
