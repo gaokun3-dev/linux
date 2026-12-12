@@ -1533,6 +1533,66 @@ void himax_hx83121a_pen_active(void)
 EXPORT_SYMBOL_GPL(himax_hx83121a_pen_active);
 
 /*
+ * For the slave: the cells of the newest frame that reach the touch
+ * threshold (the one touch zones grow from), and status word 24, which the
+ * vendor's Windows driver compares against 3000 to drop the pen data of the
+ * frame ("Pen F0 noise > %d, reject pen!").
+ */
+#define HIMAX_STATUS_PEN_NOISE		24
+
+static DEFINE_SPINLOCK(himax_cascade_lock);
+static struct {
+	u32 seq;
+	ktime_t t;
+	u16 pen_noise;
+	u64 touched[HX_ROWS];		/* bit c of word r: cell (r, c) */
+} himax_cascade_frame;
+
+static void himax_cascade_frame_update(struct himax_ts_data *ts)
+{
+	struct hx_algo *algo = ts->algo;
+	u64 touched[HX_ROWS];
+	int r, c;
+
+	for (r = 0; r < HX_ROWS; r++) {
+		u64 bits = 0;
+
+		for (c = 0; c < HX_COLS; c++)
+			if (algo->frame[r][c] >= algo->macro_threshold)
+				bits |= BIT_ULL(c);
+		touched[r] = bits;
+	}
+
+	spin_lock(&himax_cascade_lock);
+	memcpy(himax_cascade_frame.touched, touched, sizeof(touched));
+	himax_cascade_frame.pen_noise =
+		himax_frame_status(ts->event_buf, HIMAX_STATUS_PEN_NOISE);
+	himax_cascade_frame.t = ktime_get();
+	if (!++himax_cascade_frame.seq)
+		himax_cascade_frame.seq = 1;
+	spin_unlock(&himax_cascade_lock);
+}
+
+void himax_hx83121a_frame_info(int row, int col, int radius,
+			       struct himax_hx83121a_frame_info *info)
+{
+	int r0 = max(row - radius, 0), r1 = min(row + radius, HX_ROWS - 1);
+	int c0 = max(col - radius, 0), c1 = min(col + radius, HX_COLS - 1);
+	u64 mask = c0 <= c1 ? GENMASK_ULL(c1, c0) : 0;
+	int r;
+
+	spin_lock(&himax_cascade_lock);
+	info->seq = himax_cascade_frame.seq;
+	info->t = himax_cascade_frame.t;
+	info->pen_noise = himax_cascade_frame.pen_noise;
+	info->touch = false;
+	for (r = r0; r <= r1 && mask && !info->touch; r++)
+		info->touch = himax_cascade_frame.touched[r] & mask;
+	spin_unlock(&himax_cascade_lock);
+}
+EXPORT_SYMBOL_GPL(himax_hx83121a_frame_info);
+
+/*
  * The firmware takes commands through a mailbox of five 16-byte slots, used in
  * turn: A8 8A, the command, 00, its parameter, and in the last word the 16-bit
  * value that makes the eight little-endian words sum to zero.  The slot is
@@ -1791,6 +1851,7 @@ static irqreturn_t himax_ts_thread(int irq, void *data)
 	}
 
 	hx_preprocess_frame(algo, ptr);
+	himax_cascade_frame_update(ts);
 	/* dump_frame(algo); */
 
 	hx_detect_macro_zones(algo);

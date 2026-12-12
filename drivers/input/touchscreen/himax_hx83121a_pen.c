@@ -55,7 +55,23 @@
  *      device's sysfs node, which for gk3pend's uinput pen is
  *      /sys/devices/virtual, so the battery shows up as the stylus's
  *      (settings, low-battery notice).  The core warns about the missing
- *      parent once at registration.
+ *      parent once at registration;
+ *   9. withholds the anchor of frames where the "pen" is a finger: on a
+ *      charger the hand on the panel couples the charger's common-mode noise
+ *      into it, and the slave can then report a pen anchor right under a
+ *      finger, a few times a second, each for some 40 ms.  Userspace takes
+ *      that for a hovering pen, and Android cancels the finger's touch when
+ *      a stylus comes into range (stylus over touch).  A pen tip cannot be
+ *      where a finger is, so a frame whose TX1 anchor is a cell the
+ *      master's newest frame counts as touched goes to userspace with its
+ *      anchors set to "no pen" (see pen_gate()); so does one taken while the
+ *      master's pen noise word is at the vendor's limit.  Such anchors sit
+ *      on the finger's strongest cells, while a pen writing next to a finger
+ *      has its anchor outside the finger's touched cells, though often
+ *      within a cell of them: touch_radius widens the check, at the cost of
+ *      a pen-free ring around every finger.  A pen coming into range waits
+ *      entry_frames master frames first, as the finger under such an anchor
+ *      sometimes shows up only in the master's next frame or the one after.
  *
  * Userspace (gk3pend) turns the frames into a stylus: position, hover and
  * tilt from the frames, pressure, side double-tap and battery from the pen
@@ -66,7 +82,7 @@
  * stays off.
  *
  * It never touches the master, so finger touch is unaffected; it only tells
- * himax-spi when the pen is in use.
+ * himax-spi when the pen is in use, and asks it what its newest frame shows.
  *
  * Bus protocol: same as himax-spi-core.c (himax_spi_read/write,
  * himax_mcu_register_read/write, himax_mcu_interface_on) with the slave's
@@ -132,6 +148,14 @@ static int idle_poll_ms = 50;
 module_param(idle_poll_ms, int, 0644);
 MODULE_PARM_DESC(idle_poll_ms, "frame polling period while idle");
 
+static int touch_radius;
+module_param(touch_radius, int, 0644);
+MODULE_PARM_DESC(touch_radius, "withhold a pen anchor this many cells or closer to a touched master cell (0 = on one, -1 = never)");
+
+static int entry_frames = 2;
+module_param(entry_frames, int, 0644);
+MODULE_PARM_DESC(entry_frames, "master frames a pen coming into range waits for before it is passed on");
+
 #define F_READ			0xf5
 #define F_WRITE			0xf4
 
@@ -163,13 +187,54 @@ MODULE_PARM_DESC(idle_poll_ms, "frame polling period while idle");
 #define HDR_OK(d)		((d)[0] == 0x5a && (d)[1] == 0xa5)
 #define REINIT_AFTER		30		/* bad frames in a row (~250 ms) */
 
-/* Also the record handed out by read() on /dev/gk3_pen. */
+/*
+ * Also the record handed out by read() on /dev/gk3_pen.  A frame whose
+ * anchor is withheld (9.) reaches userspace with both anchors 0x00ff and
+ * says why in flags; the debugfs ring keeps it as read, with the same
+ * reason.  Repeated frames, frames without the 5a a5 header and frames
+ * whose TX1 centre is below PEN_PEAK_MIN are not checked: their flags only
+ * tell whether they have a TX1 anchor.
+ */
 struct pen_rec {
 	u64 t_ns;
 	u32 seq;
-	u32 flags;			/* bit0: TX1 anchor valid */
+	u32 flags;
 	u8 data[FRAME_LEN];
 };
+
+#define PEN_REC_TX1		BIT(0)	/* TX1 anchor valid (to userspace: and passed on) */
+#define PEN_HELD_TOUCH		BIT(1)	/* withheld: a touched master cell at the anchor */
+#define PEN_HELD_NOISE		BIT(2)	/* withheld: master pen noise word at the limit */
+#define PEN_HELD_ENTRY		BIT(3)	/* withheld: coming into range, waiting for the master */
+
+/* The vendor's Windows driver drops the pen data at this status word 24. */
+#define PEN_NOISE_LIMIT		3000
+/*
+ * gk3pend takes a frame for a pen only from this TX1 centre value on (the
+ * HPP3 seed threshold); weaker anchors are not checked.
+ */
+#define PEN_PEAK_MIN		200
+/*
+ * The pen is in range as gk3pend sees it (its STALE_MS and release delay):
+ * an anchor was passed on in the last RANGE_STALE_MS, and since the first
+ * frame without a pen that userspace got after it, no frame came
+ * RANGE_GAP_MS or more later, nor did RANGE_GAP_MS pass without a frame
+ * (gk3pend lets the pen go at the first wakeup, a frame or its 30 ms
+ * timeout, at least RANGE_GAP_MS after that first frame).  An anchor more
+ * than RANGE_JUMP cells (some 16 mm: a pen moving 1 m/s covers 8 mm in a
+ * frame at 120 Hz) from the last one passed on, or from the last one
+ * checked, belongs to something else.
+ */
+#define RANGE_STALE_MS		150
+#define RANGE_GAP_MS		30
+#define RANGE_JUMP		4
+/* Master data this old says nothing about the slave frame at hand. */
+#define MASTER_STALE_MS		50
+/*
+ * A pen coming into range is passed on after this long at the latest, as
+ * long as its anchors keep coming.
+ */
+#define ENTRY_MAX_MS		50
 
 struct gk3_pen {
 	struct kref ref;		/* probe, plus one per open /dev/gk3_pen */
@@ -216,6 +281,19 @@ struct gk3_pen {
 	struct delayed_work idle_poll;
 	u32 idle_enters, idle_polls;
 	u32 hints, hint_wakes;		/* pen-in-use writes, and those that ended idle */
+
+	/* anchors withheld from userspace (9.), see pen_gate() */
+	ktime_t anchor_t;		/* last new frame checked, and its anchor */
+	int anchor_row, anchor_col;
+	ktime_t pass_t;			/* last one passed on, and its anchor */
+	int pass_row, pass_col;
+	bool missed;			/* userspace got a frame without a pen since, */
+	ktime_t miss_t;			/* the first one at miss_t */
+	ktime_t out_t;			/* last new frame handed to userspace */
+	bool entry;			/* coming into range: waiting since entry_t */
+	ktime_t entry_t;
+	u32 entry_seq;			/* master frame count at entry_t */
+	u32 passed, weak, held_touch, held_noise, held_entry;
 };
 
 /*
@@ -441,11 +519,115 @@ static s16 grid_peak(const u8 *w, int first_word)
 	return peak;
 }
 
+/* Userspace gets a frame at @t that shows no pen. */
+static void pen_range_miss(struct gk3_pen *p, ktime_t t)
+{
+	if (!p->missed) {
+		p->missed = true;
+		p->miss_t = t;
+	}
+}
+
+static bool pen_near(int row, int col, int row2, int col2)
+{
+	return abs(row - row2) <= RANGE_JUMP && abs(col - col2) <= RANGE_JUMP;
+}
+
+/*
+ * A new frame read at @t with a TX1 anchor of at least PEN_PEAK_MIN
+ * (p->tx1_row/col hold the anchor): 0 to pass it on, or why its anchor is
+ * withheld (9.).
+ *
+ * The master's newest frame decides: a touched cell within touch_radius of
+ * the anchor, or its pen noise word at PEN_NOISE_LIMIT, withholds the
+ * anchor.  A pen not in range (see RANGE_STALE_MS) also waits until
+ * entry_frames more master frames have come, and so have been checked, or
+ * ENTRY_MAX_MS have passed: a finger can reach the master's frames a frame
+ * or two after the slave's anchor under it.  Without master frames from the
+ * last MASTER_STALE_MS (screen off, a master re-init, most of the time in
+ * IDLE) nothing is withheld.
+ */
+static u32 pen_gate(struct gk3_pen *p, ktime_t t)
+{
+	struct himax_hx83121a_frame_info m;
+	int row = (s8)p->tx1_row, col = (s8)p->tx1_col;
+	bool fresh, in_range;
+	u32 held = 0;
+
+	himax_hx83121a_frame_info(row, col, READ_ONCE(touch_radius), &m);
+	fresh = m.seq && ktime_ms_delta(t, m.t) < MASTER_STALE_MS;
+	in_range = ktime_ms_delta(t, p->pass_t) <= RANGE_STALE_MS &&
+		   pen_near(row, col, p->pass_row, p->pass_col) &&
+		   (!p->missed ||
+		    (ktime_ms_delta(p->out_t, p->miss_t) < RANGE_GAP_MS &&
+		     ktime_ms_delta(t, p->out_t) < RANGE_GAP_MS));
+	/* an entry belongs to the anchors that started it */
+	if (p->entry && (ktime_ms_delta(t, p->anchor_t) > RANGE_GAP_MS ||
+			 !pen_near(row, col, p->anchor_row, p->anchor_col)))
+		p->entry = false;
+	p->anchor_t = t;
+	p->anchor_row = row;
+	p->anchor_col = col;
+
+	if (fresh) {
+		if (m.pen_noise >= PEN_NOISE_LIMIT)
+			held = PEN_HELD_NOISE;
+		else if (m.touch)
+			held = PEN_HELD_TOUCH;
+	}
+	if (!held && fresh && !in_range) {
+		if (!p->entry) {
+			p->entry = true;
+			p->entry_t = t;
+			p->entry_seq = m.seq;
+		}
+		if (m.seq - p->entry_seq < (u32)max(READ_ONCE(entry_frames), 0) &&
+		    ktime_ms_delta(t, p->entry_t) < ENTRY_MAX_MS)
+			held = PEN_HELD_ENTRY;
+	}
+
+	switch (held) {
+	case 0:
+		p->passed++;
+		p->pass_t = t;
+		p->pass_row = row;
+		p->pass_col = col;
+		p->missed = false;
+		p->entry = false;
+		return 0;
+	case PEN_HELD_TOUCH:
+		p->held_touch++;
+		p->entry = false;
+		break;
+	case PEN_HELD_NOISE:
+		p->held_noise++;
+		p->entry = false;
+		break;
+	case PEN_HELD_ENTRY:
+		p->held_entry++;
+		break;
+	}
+	pen_range_miss(p, t);
+	return held;
+}
+
+/* What userspace sees for a frame without a pen: both anchors 0x00ff. */
+static void pen_clear_anchors(u8 *d)
+{
+	u8 *w = d + WORDS_OFF;
+
+	put_unaligned_le16(0xff, w);
+	put_unaligned_le16(0xff, w + 2);
+	put_unaligned_le16(0xff, w + 2 * TX2_WORD);
+	put_unaligned_le16(0xff, w + 2 * TX2_WORD + 2);
+}
+
 static void pen_account(struct gk3_pen *p, const u8 *d, ktime_t t)
 {
 	const u8 *w = d + WORDS_OFF;
 	struct pen_rec *r = &p->ring[p->ring_head];
 	bool valid1, valid2, zero = !memchr_inv(d, 0, FRAME_LEN);
+	u32 held = 0;
 
 	p->tx1_row = get_unaligned_le16(w);
 	p->tx1_col = get_unaligned_le16(w + 2);
@@ -470,10 +652,24 @@ static void pen_account(struct gk3_pen *p, const u8 *d, ktime_t t)
 	} else if (!memcmp(d, p->last, FRAME_LEN)) {
 		p->dups++;
 	} else {
+		/* the TX1 grid's centre cell is the anchor (word 2 + 40) */
+		if (valid1 && (s16)get_unaligned_le16(w + 2 * (2 + GRID / 2)) >= PEN_PEAK_MIN) {
+			held = pen_gate(p, t);
+		} else {
+			if (valid1)
+				p->weak++;
+			pen_range_miss(p, t);
+		}
+		p->out_t = t;
 		p->uniq.t_ns = ktime_to_ns(t);
 		p->uniq.seq = p->seq;
-		p->uniq.flags = valid1;
+		if (held)
+			p->uniq.flags = held;
+		else
+			p->uniq.flags = valid1 ? PEN_REC_TX1 : 0;
 		memcpy(p->uniq.data, d, FRAME_LEN);
+		if (held)
+			pen_clear_anchors(p->uniq.data);
 		WRITE_ONCE(p->uniq_seq, p->uniq_seq + 1);
 		wake_up_interruptible(&p->wq);
 	}
@@ -496,7 +692,7 @@ static void pen_account(struct gk3_pen *p, const u8 *d, ktime_t t)
 
 	r->t_ns = ktime_to_ns(t);
 	r->seq = p->seq++;
-	r->flags = valid1;
+	r->flags = (valid1 ? PEN_REC_TX1 : 0) | held;
 	memcpy(r->data, d, FRAME_LEN);
 	p->ring_head = (p->ring_head + 1) % RING_LEN;
 
@@ -753,6 +949,9 @@ static int stats_show(struct seq_file *s, void *unused)
 	seq_printf(s, "idle %d enters %u polls %u hints %u hint_wakes %u (idle_after_ms %d idle_poll_ms %d)\n",
 		   p->idle, p->idle_enters, p->idle_polls, p->hints, p->hint_wakes,
 		   idle_after_ms, idle_poll_ms);
+	seq_printf(s, "anchors passed %u weak %u held touch %u noise %u entry %u (touch_radius %d entry_frames %d)\n",
+		   p->passed, p->weak, p->held_touch, p->held_noise, p->held_entry,
+		   touch_radius, entry_frames);
 	seq_printf(s, "last hdr %*ph tx1 %04x/%04x peak %d tx2 %04x/%04x peak %d\n",
 		   4, p->last, p->tx1_row, p->tx1_col, p->tx1_peak,
 		   p->tx2_row, p->tx2_col, p->tx2_peak);
