@@ -1011,10 +1011,14 @@ end:
 	 * lose the state.
 	 */
 	if (!priv->plugged) {
-		if (phy_deinit) {
-			msm_dp_aux_enable_xfers(priv->aux, false);
+		/*
+		 * Probing re-enabled the transfers. Without a sink they would
+		 * only run into timeouts, e.g. when the link of the removed
+		 * sink is torn down while the PHY is still up.
+		 */
+		msm_dp_aux_enable_xfers(priv->aux, false);
+		if (phy_deinit)
 			msm_dp_display_host_phy_exit(priv);
-		}
 
 		pm_runtime_put_sync(&dp->pdev->dev);
 	}
