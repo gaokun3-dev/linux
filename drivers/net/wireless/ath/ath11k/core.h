@@ -305,6 +305,8 @@ enum ath11k_dev_flags {
 	ATH11K_FLAG_SYSTEM_SUSPEND,
 	/* a firmware crash waits for a system suspend to end, or for its reset */
 	ATH11K_FLAG_CRASH_PENDING,
+	/* from PM_HIBERNATION_PREPARE until PM_POST_HIBERNATION */
+	ATH11K_FLAG_HIBERNATION,
 };
 
 enum ath11k_monitor_flags {
