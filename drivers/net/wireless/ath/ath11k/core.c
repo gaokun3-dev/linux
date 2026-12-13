@@ -2861,10 +2861,12 @@ static int ath11k_core_pm_notify(struct notifier_block *nb,
 		break;
 	case PM_HIBERNATION_PREPARE:
 		ab->actual_pm_policy = ATH11K_PM_DEFAULT;
+		set_bit(ATH11K_FLAG_HIBERNATION, &ab->dev_flags);
 		set_bit(ATH11K_FLAG_SYSTEM_SUSPEND, &ab->dev_flags);
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
+		clear_bit(ATH11K_FLAG_HIBERNATION, &ab->dev_flags);
 		clear_bit(ATH11K_FLAG_SYSTEM_SUSPEND, &ab->dev_flags);
 		/* Pairs with the barrier in ath11k_core_schedule_reset(). */
 		smp_mb__after_atomic();
