@@ -183,7 +183,7 @@ static int msm_dp_panel_read_dpcd(struct msm_dp_panel *msm_dp_panel)
 {
 	int rc, max_lttpr_lanes, max_lttpr_rate;
 	struct msm_dp_panel_private *panel;
-	struct msm_dp_link_info *link_info;
+	struct msm_dp_link_info *link_info, info = {};
 	struct msm_dp_link *link;
 	u8 *dpcd, major, minor;
 
@@ -194,7 +194,14 @@ static int msm_dp_panel_read_dpcd(struct msm_dp_panel *msm_dp_panel)
 		return rc;
 
 	msm_dp_panel->vsc_sdp_supported = drm_dp_vsc_sdp_supported(panel->aux, dpcd);
-	link_info = &msm_dp_panel->link_info;
+	/*
+	 * Fill in a fresh copy: the rate below is only taken from MAX_LINK_RATE
+	 * when none is set yet, and the capabilities are ORed in. A sink that
+	 * comes back with other capabilities, such as a USB-C monitor switching
+	 * between two and four lanes, would otherwise keep the rate of the
+	 * previous connection.
+	 */
+	link_info = &info;
 	link_info->revision = dpcd[DP_DPCD_REV];
 	major = (link_info->revision >> 4) & 0x0f;
 	minor = link_info->revision & 0x0f;
@@ -299,6 +306,8 @@ static int msm_dp_panel_read_dpcd(struct msm_dp_panel *msm_dp_panel)
 
 	if (drm_dp_enhanced_frame_cap(dpcd))
 		link_info->capabilities |= DP_LINK_CAP_ENHANCED_FRAMING;
+
+	msm_dp_panel->link_info = info;
 
 	msm_dp_panel_read_psr_cap(panel);
 
