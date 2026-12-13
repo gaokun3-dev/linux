@@ -1259,9 +1259,9 @@ static int dw_pcie_pme_received(struct dw_pcie *pci)
 	return FIELD_GET(PCI_EXP_RTSTA_PME_RQ_ID, val);
 }
 
-int dw_pcie_suspend_noirq(struct dw_pcie *pci)
+int dw_pcie_suspend_noirq(struct dw_pcie *pci, bool force)
 {
-	bool d3cold, pme_capable = false;
+	bool d3cold_possible, pme_capable = false;
 	int ret = 0, rid;
 	u32 val;
 
@@ -1269,14 +1269,13 @@ int dw_pcie_suspend_noirq(struct dw_pcie *pci)
 	if (!pci->link_up_at_suspend)
 		goto stop_link;
 
-	d3cold = pci_host_common_d3cold_possible(pci->pp.bridge, &pme_capable);
-
 	/*
 	 * Enter L2 if D3cold is possible, or if the platform loses RC power
 	 * during suspend (in which case L2 entry is required to notify
 	 * endpoints before power loss, regardless of D3cold support).
 	 */
-	if (!d3cold && !pci->pp.suspend_poweroff)
+	d3cold_possible = pci_host_common_d3cold_possible(pci->pp.bridge, &pme_capable);
+	if (!d3cold_possible && !force && !pci->pp.suspend_poweroff)
 		return 0;
 
 	/*
