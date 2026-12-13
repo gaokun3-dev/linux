@@ -2602,7 +2602,32 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
  */
 static int qcom_pcie_freeze_noirq(struct device *dev)
 {
-	return qcom_pcie_suspend(dev, true);
+	struct qcom_pcie *pcie;
+	struct dw_pcie *pci;
+	int ret;
+
+	ret = qcom_pcie_suspend(dev, true);
+	if (ret)
+		return ret;
+
+	pcie = dev_get_drvdata(dev);
+	if (!pcie || pcie->cfg->firmware_managed)
+		return 0;
+
+	/*
+	 * dw_pcie_suspend_noirq() keeps the devices below powered when one of
+	 * them may wake the system with PME from D3cold. The image is resumed
+	 * after a power cycle, which powers them off anyway, and a restored
+	 * kernel powers them on in qcom_pcie_host_init() only if they were
+	 * powered off here.
+	 */
+	pci = pcie->pci;
+	if (pci->suspended && pci->pp.skip_pwrctrl_off) {
+		pci_pwrctrl_power_off_devices(pci->dev);
+		pci->pp.skip_pwrctrl_off = false;
+	}
+
+	return 0;
 }
 
 static int qcom_pcie_resume_noirq(struct device *dev)
