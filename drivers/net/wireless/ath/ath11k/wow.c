@@ -752,6 +752,24 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 	bool rings_ready;
 	int ret;
 
+	/*
+	 * Hibernation powers the device off once the image is written, so
+	 * firmware left in WoW does not survive it. Decline WoWLAN: cfg80211
+	 * then disconnects and suspends again without it, mac80211 stops the
+	 * device, and ath11k_core_suspend_late() powers it down under the
+	 * default policy that ath11k_core_pm_notify() selects for hibernation.
+	 * A firmware that has crashed already takes the path below instead,
+	 * whose reset after the resume also restarts the queues that crash
+	 * recovery has stopped.
+	 */
+	if (test_bit(ATH11K_FLAG_HIBERNATION, &ar->ab->dev_flags) &&
+	    !test_bit(ATH11K_FLAG_CRASH_PENDING, &ar->ab->dev_flags)) {
+		mutex_lock(&ar->conf_mutex);
+		ar->wow.declined = 0;
+		mutex_unlock(&ar->conf_mutex);
+		return 1;
+	}
+
 	ret = ath11k_mac_wait_tx_complete(ar);
 	if (ret) {
 		ath11k_warn(ar->ab, "failed to wait tx complete: %d\n", ret);
