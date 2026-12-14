@@ -84,22 +84,70 @@ static void dpu_hw_dsc_disable_1_2(struct dpu_hw_dsc *hw_dsc)
 	DPU_REG_WRITE(hw, sblk->enc.base + DSC_MAIN_CONF, 0);
 }
 
-static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
-				  struct drm_dsc_config *dsc,
-				  u32 mode,
-				  u32 initial_lines)
-{
+/*
+ * Where the DSC register values go: written to the hardware, or compared with
+ * what it holds (check_sblk set), the first difference kept.
+ */
+struct dpu_hw_dsc_out {
 	struct dpu_hw_blk_reg_map *hw;
+	const struct dpu_dsc_sub_blks *check_sblk;
+	bool differs;
+	u32 off, hw_val, want;
+};
+
+/*
+ * The bits of a register the check compares.  The split of the picture
+ * between the two encoders of a bonded display may be set up otherwise: the
+ * UEFI of the Huawei MateBook E Go runs each encoder on its own half of the
+ * picture, as a picture of its own, without split panel mode, which yields
+ * the same stream per link.  So leave out the picture size and the split and
+ * multiplex bits; the slice and rate control setup has to match.
+ */
+static u32 dsc_check_mask(const struct dpu_dsc_sub_blks *sblk, u32 off)
+{
+	if (off == DSC_CMN_MAIN_CNF)
+		return ~(u32)(BIT(0) | BIT(1));
+	if (off == sblk->enc.base + DSC_PICTURE_SIZE)
+		return 0;
+	if (off == sblk->ctl.base + DSC_CFG)
+		return ~(u32)(BIT(12) | BIT(13));
+
+	return ~0;
+}
+
+static void dsc_out(struct dpu_hw_dsc_out *o, u32 off, u32 val)
+{
+	u32 hw_val, mask;
+
+	if (!o->check_sblk) {
+		DPU_REG_WRITE(o->hw, off, val);
+		return;
+	}
+
+	if (o->differs)
+		return;
+
+	mask = dsc_check_mask(o->check_sblk, off);
+	hw_val = DPU_REG_READ(o->hw, off);
+	if ((hw_val ^ val) & mask) {
+		o->differs = true;
+		o->off = off;
+		o->hw_val = hw_val & mask;
+		o->want = val & mask;
+	}
+}
+
+static void dpu_hw_dsc_config_regs_1_2(struct dpu_hw_dsc_out *o,
+				       struct dpu_hw_dsc *hw_dsc,
+				       struct drm_dsc_config *dsc,
+				       u32 mode,
+				       u32 initial_lines)
+{
 	const struct dpu_dsc_sub_blks *sblk;
 	u32 data = 0;
 	u32 det_thresh_flatness;
 	u32 num_active_slice_per_enc;
 	u32 bpp;
-
-	if (!hw_dsc || !dsc)
-		return;
-
-	hw = &hw_dsc->hw;
 
 	sblk = hw_dsc->caps->sblk;
 
@@ -115,7 +163,7 @@ static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
 
 	data |= (num_active_slice_per_enc & 0x3) << 7;
 
-	DPU_REG_WRITE(hw, DSC_CMN_MAIN_CNF, data);
+	dsc_out(o, DSC_CMN_MAIN_CNF, data);
 
 	data = (initial_lines & 0xff);
 
@@ -124,7 +172,7 @@ static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
 
 	data |= (_dsc_calc_output_buf_max_addr(hw_dsc, num_active_slice_per_enc) << 18);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + ENC_DF_CTRL, data);
+	dsc_out(o, sblk->enc.base + ENC_DF_CTRL, data);
 
 	data = (dsc->dsc_version_minor & 0xf) << 28;
 	if (dsc->dsc_version_minor == 0x2) {
@@ -152,63 +200,63 @@ static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
 	data |= (dsc->line_buf_depth & 0xf) << 6;
 	data |= dsc->bits_per_component & 0xf;
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_MAIN_CONF, data);
+	dsc_out(o, sblk->enc.base + DSC_MAIN_CONF, data);
 
 	data = (dsc->pic_width & 0xffff) |
 		((dsc->pic_height & 0xffff) << 16);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_PICTURE_SIZE, data);
+	dsc_out(o, sblk->enc.base + DSC_PICTURE_SIZE, data);
 
 	data = (dsc->slice_width & 0xffff) |
 		((dsc->slice_height & 0xffff) << 16);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_SLICE_SIZE, data);
+	dsc_out(o, sblk->enc.base + DSC_SLICE_SIZE, data);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_MISC_SIZE,
-		      (dsc->slice_chunk_size) & 0xffff);
+	dsc_out(o, sblk->enc.base + DSC_MISC_SIZE,
+		(dsc->slice_chunk_size) & 0xffff);
 
 	data = (dsc->initial_xmit_delay & 0xffff) |
 		((dsc->initial_dec_delay & 0xffff) << 16);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_HRD_DELAYS, data);
+	dsc_out(o, sblk->enc.base + DSC_HRD_DELAYS, data);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_SCALE,
-		      dsc->initial_scale_value & 0x3f);
+	dsc_out(o, sblk->enc.base + DSC_RC_SCALE,
+		dsc->initial_scale_value & 0x3f);
 
 	data = (dsc->scale_increment_interval & 0xffff) |
 		((dsc->scale_decrement_interval & 0x7ff) << 16);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_SCALE_INC_DEC, data);
+	dsc_out(o, sblk->enc.base + DSC_RC_SCALE_INC_DEC, data);
 
 	data = (dsc->first_line_bpg_offset & 0x1f) |
 		((dsc->second_line_bpg_offset & 0x1f) << 5);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_OFFSETS_1, data);
+	dsc_out(o, sblk->enc.base + DSC_RC_OFFSETS_1, data);
 
 	data = (dsc->nfl_bpg_offset & 0xffff) |
 		((dsc->slice_bpg_offset & 0xffff) << 16);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_OFFSETS_2, data);
+	dsc_out(o, sblk->enc.base + DSC_RC_OFFSETS_2, data);
 
 	data = (dsc->initial_offset & 0xffff) |
 		((dsc->final_offset & 0xffff) << 16);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_OFFSETS_3, data);
+	dsc_out(o, sblk->enc.base + DSC_RC_OFFSETS_3, data);
 
 	data = (dsc->nsl_bpg_offset & 0xffff) |
 		((dsc->second_line_offset_adj & 0xffff) << 16);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_OFFSETS_4, data);
+	dsc_out(o, sblk->enc.base + DSC_RC_OFFSETS_4, data);
 
 	det_thresh_flatness = drm_dsc_flatness_det_thresh(dsc);
 	data = (dsc->flatness_min_qp & 0x1f) |
 		((dsc->flatness_max_qp & 0x1f) << 5) |
 		((det_thresh_flatness & 0xff) << 10);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_FLATNESS_QP, data);
+	dsc_out(o, sblk->enc.base + DSC_FLATNESS_QP, data);
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_MODEL_SIZE,
-		      (dsc->rc_model_size) & 0xffff);
+	dsc_out(o, sblk->enc.base + DSC_RC_MODEL_SIZE,
+		(dsc->rc_model_size) & 0xffff);
 
 	data = dsc->rc_edge_factor & 0xf;
 	data |= (dsc->rc_quant_incr_limit0 & 0x1f) << 8;
@@ -216,7 +264,7 @@ static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
 	data |= (dsc->rc_tgt_offset_high & 0xf) << 20;
 	data |= (dsc->rc_tgt_offset_low & 0xf) << 24;
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_CONFIG, data);
+	dsc_out(o, sblk->enc.base + DSC_RC_CONFIG, data);
 
 	/* program the dsc wrapper */
 	data = BIT(0); /* encoder enable */
@@ -235,20 +283,15 @@ static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
 	if (!(mode & DSC_MODE_VIDEO))
 		data |= BIT(17);
 
-	DPU_REG_WRITE(hw, sblk->ctl.base + DSC_CFG, data);
+	dsc_out(o, sblk->ctl.base + DSC_CFG, data);
 }
 
-static void dpu_hw_dsc_config_thresh_1_2(struct dpu_hw_dsc *hw_dsc,
-					 struct drm_dsc_config *dsc)
+static void dpu_hw_dsc_config_thresh_regs_1_2(struct dpu_hw_dsc_out *o,
+					      struct dpu_hw_dsc *hw_dsc,
+					      struct drm_dsc_config *dsc)
 {
-	struct dpu_hw_blk_reg_map *hw;
 	const struct dpu_dsc_sub_blks *sblk;
 	struct drm_dsc_rc_range_parameters *rc;
-
-	if (!hw_dsc || !dsc)
-		return;
-
-	hw = &hw_dsc->hw;
 
 	sblk = hw_dsc->caps->sblk;
 
@@ -259,24 +302,24 @@ static void dpu_hw_dsc_config_thresh_1_2(struct dpu_hw_dsc *hw_dsc,
 	 * each register contains 4 thresh values with the last register
 	 * containing only 2 thresh values
 	 */
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_BUF_THRESH_0,
-		      (dsc->rc_buf_thresh[0] << 0) |
-		      (dsc->rc_buf_thresh[1] << 8) |
-		      (dsc->rc_buf_thresh[2] << 16) |
-		      (dsc->rc_buf_thresh[3] << 24));
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_BUF_THRESH_1,
-		      (dsc->rc_buf_thresh[4] << 0) |
-		      (dsc->rc_buf_thresh[5] << 8) |
-		      (dsc->rc_buf_thresh[6] << 16) |
-		      (dsc->rc_buf_thresh[7] << 24));
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_BUF_THRESH_2,
-		      (dsc->rc_buf_thresh[8] << 0) |
-		      (dsc->rc_buf_thresh[9] << 8) |
-		      (dsc->rc_buf_thresh[10] << 16) |
-		      (dsc->rc_buf_thresh[11] << 24));
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_BUF_THRESH_3,
-		      (dsc->rc_buf_thresh[12] << 0) |
-		      (dsc->rc_buf_thresh[13] << 8));
+	dsc_out(o, sblk->enc.base + DSC_RC_BUF_THRESH_0,
+		(dsc->rc_buf_thresh[0] << 0) |
+		(dsc->rc_buf_thresh[1] << 8) |
+		(dsc->rc_buf_thresh[2] << 16) |
+		(dsc->rc_buf_thresh[3] << 24));
+	dsc_out(o, sblk->enc.base + DSC_RC_BUF_THRESH_1,
+		(dsc->rc_buf_thresh[4] << 0) |
+		(dsc->rc_buf_thresh[5] << 8) |
+		(dsc->rc_buf_thresh[6] << 16) |
+		(dsc->rc_buf_thresh[7] << 24));
+	dsc_out(o, sblk->enc.base + DSC_RC_BUF_THRESH_2,
+		(dsc->rc_buf_thresh[8] << 0) |
+		(dsc->rc_buf_thresh[9] << 8) |
+		(dsc->rc_buf_thresh[10] << 16) |
+		(dsc->rc_buf_thresh[11] << 24));
+	dsc_out(o, sblk->enc.base + DSC_RC_BUF_THRESH_3,
+		(dsc->rc_buf_thresh[12] << 0) |
+		(dsc->rc_buf_thresh[13] << 8));
 
 	/*
 	 * with min/max_QP -- 5 bits
@@ -285,62 +328,115 @@ static void dpu_hw_dsc_config_thresh_1_2(struct dpu_hw_dsc *hw_dsc,
 	 * With BPG_OFFSET -- 6 bits
 	 * each register contains 5 BPG_offset for total of 15
 	 */
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_MIN_QP_0,
-		      (rc[0].range_min_qp << 0) |
-		      (rc[1].range_min_qp << 5) |
-		      (rc[2].range_min_qp << 10) |
-		      (rc[3].range_min_qp << 15) |
-		      (rc[4].range_min_qp << 20));
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_MAX_QP_0,
-		      (rc[0].range_max_qp << 0) |
-		      (rc[1].range_max_qp << 5) |
-		      (rc[2].range_max_qp << 10) |
-		      (rc[3].range_max_qp << 15) |
-		      (rc[4].range_max_qp << 20));
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_RANGE_BPG_OFFSETS_0,
-		      (rc[0].range_bpg_offset << 0) |
-		      (rc[1].range_bpg_offset << 6) |
-		      (rc[2].range_bpg_offset << 12) |
-		      (rc[3].range_bpg_offset << 18) |
-		      (rc[4].range_bpg_offset << 24));
+	dsc_out(o, sblk->enc.base + DSC_RC_MIN_QP_0,
+		(rc[0].range_min_qp << 0) |
+		(rc[1].range_min_qp << 5) |
+		(rc[2].range_min_qp << 10) |
+		(rc[3].range_min_qp << 15) |
+		(rc[4].range_min_qp << 20));
+	dsc_out(o, sblk->enc.base + DSC_RC_MAX_QP_0,
+		(rc[0].range_max_qp << 0) |
+		(rc[1].range_max_qp << 5) |
+		(rc[2].range_max_qp << 10) |
+		(rc[3].range_max_qp << 15) |
+		(rc[4].range_max_qp << 20));
+	dsc_out(o, sblk->enc.base + DSC_RC_RANGE_BPG_OFFSETS_0,
+		(rc[0].range_bpg_offset << 0) |
+		(rc[1].range_bpg_offset << 6) |
+		(rc[2].range_bpg_offset << 12) |
+		(rc[3].range_bpg_offset << 18) |
+		(rc[4].range_bpg_offset << 24));
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_MIN_QP_1,
-		      (rc[5].range_min_qp << 0) |
-		      (rc[6].range_min_qp << 5) |
-		      (rc[7].range_min_qp << 10) |
-		      (rc[8].range_min_qp << 15) |
-		      (rc[9].range_min_qp << 20));
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_MAX_QP_1,
-		      (rc[5].range_max_qp << 0) |
-		      (rc[6].range_max_qp << 5) |
-		      (rc[7].range_max_qp << 10) |
-		      (rc[8].range_max_qp << 15) |
-		      (rc[9].range_max_qp << 20));
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_RANGE_BPG_OFFSETS_1,
-		      (rc[5].range_bpg_offset << 0) |
-		      (rc[6].range_bpg_offset << 6) |
-		      (rc[7].range_bpg_offset << 12) |
-		      (rc[8].range_bpg_offset << 18) |
-		      (rc[9].range_bpg_offset << 24));
+	dsc_out(o, sblk->enc.base + DSC_RC_MIN_QP_1,
+		(rc[5].range_min_qp << 0) |
+		(rc[6].range_min_qp << 5) |
+		(rc[7].range_min_qp << 10) |
+		(rc[8].range_min_qp << 15) |
+		(rc[9].range_min_qp << 20));
+	dsc_out(o, sblk->enc.base + DSC_RC_MAX_QP_1,
+		(rc[5].range_max_qp << 0) |
+		(rc[6].range_max_qp << 5) |
+		(rc[7].range_max_qp << 10) |
+		(rc[8].range_max_qp << 15) |
+		(rc[9].range_max_qp << 20));
+	dsc_out(o, sblk->enc.base + DSC_RC_RANGE_BPG_OFFSETS_1,
+		(rc[5].range_bpg_offset << 0) |
+		(rc[6].range_bpg_offset << 6) |
+		(rc[7].range_bpg_offset << 12) |
+		(rc[8].range_bpg_offset << 18) |
+		(rc[9].range_bpg_offset << 24));
 
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_MIN_QP_2,
-		      (rc[10].range_min_qp << 0) |
-		      (rc[11].range_min_qp << 5) |
-		      (rc[12].range_min_qp << 10) |
-		      (rc[13].range_min_qp << 15) |
-		      (rc[14].range_min_qp << 20));
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_MAX_QP_2,
-		      (rc[10].range_max_qp << 0) |
-		      (rc[11].range_max_qp << 5) |
-		      (rc[12].range_max_qp << 10) |
-		      (rc[13].range_max_qp << 15) |
-		      (rc[14].range_max_qp << 20));
-	DPU_REG_WRITE(hw, sblk->enc.base + DSC_RC_RANGE_BPG_OFFSETS_2,
-		      (rc[10].range_bpg_offset << 0) |
-		      (rc[11].range_bpg_offset << 6) |
-		      (rc[12].range_bpg_offset << 12) |
-		      (rc[13].range_bpg_offset << 18) |
-		      (rc[14].range_bpg_offset << 24));
+	dsc_out(o, sblk->enc.base + DSC_RC_MIN_QP_2,
+		(rc[10].range_min_qp << 0) |
+		(rc[11].range_min_qp << 5) |
+		(rc[12].range_min_qp << 10) |
+		(rc[13].range_min_qp << 15) |
+		(rc[14].range_min_qp << 20));
+	dsc_out(o, sblk->enc.base + DSC_RC_MAX_QP_2,
+		(rc[10].range_max_qp << 0) |
+		(rc[11].range_max_qp << 5) |
+		(rc[12].range_max_qp << 10) |
+		(rc[13].range_max_qp << 15) |
+		(rc[14].range_max_qp << 20));
+	dsc_out(o, sblk->enc.base + DSC_RC_RANGE_BPG_OFFSETS_2,
+		(rc[10].range_bpg_offset << 0) |
+		(rc[11].range_bpg_offset << 6) |
+		(rc[12].range_bpg_offset << 12) |
+		(rc[13].range_bpg_offset << 18) |
+		(rc[14].range_bpg_offset << 24));
+}
+
+static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
+				  struct drm_dsc_config *dsc,
+				  u32 mode,
+				  u32 initial_lines)
+{
+	struct dpu_hw_dsc_out o = { };
+
+	if (!hw_dsc || !dsc)
+		return;
+
+	o.hw = &hw_dsc->hw;
+	dpu_hw_dsc_config_regs_1_2(&o, hw_dsc, dsc, mode, initial_lines);
+}
+
+static void dpu_hw_dsc_config_thresh_1_2(struct dpu_hw_dsc *hw_dsc,
+					 struct drm_dsc_config *dsc)
+{
+	struct dpu_hw_dsc_out o = { };
+
+	if (!hw_dsc || !dsc)
+		return;
+
+	o.hw = &hw_dsc->hw;
+	dpu_hw_dsc_config_thresh_regs_1_2(&o, hw_dsc, dsc);
+}
+
+/*
+ * Whether the encoder runs what dsc_config, dsc_config_thresh and
+ * dsc_bind_pingpong_blk would program for @dsc, @mode, @initial_lines and @pp,
+ * but for how the picture is split between encoders, see dsc_check_mask()
+ */
+static int dpu_hw_dsc_check_config_1_2(struct dpu_hw_dsc *hw_dsc,
+				       struct drm_dsc_config *dsc,
+				       u32 mode, u32 initial_lines,
+				       enum dpu_pingpong pp,
+				       char *msg, size_t len)
+{
+	const struct dpu_dsc_sub_blks *sblk = hw_dsc->caps->sblk;
+	struct dpu_hw_dsc_out o = { .hw = &hw_dsc->hw, .check_sblk = sblk };
+
+	dpu_hw_dsc_config_regs_1_2(&o, hw_dsc, dsc, mode, initial_lines);
+	dpu_hw_dsc_config_thresh_regs_1_2(&o, hw_dsc, dsc);
+	dsc_out(&o, sblk->ctl.base + DSC_CTL, (pp - PINGPONG_0) & 0x7);
+
+	if (o.differs) {
+		snprintf(msg, len, "DSC_%d register %#x is %#x, the mode needs %#x",
+			 hw_dsc->idx - DSC_0, o.off, o.hw_val, o.want);
+		return -EINVAL;
+	}
+
+	return 0;
 }
 
 static void dpu_hw_dsc_bind_pingpong_blk_1_2(struct dpu_hw_dsc *hw_dsc,
@@ -366,6 +462,7 @@ static void _setup_dcs_ops_1_2(struct dpu_hw_dsc_ops *ops)
 	ops->dsc_config = dpu_hw_dsc_config_1_2;
 	ops->dsc_config_thresh = dpu_hw_dsc_config_thresh_1_2;
 	ops->dsc_bind_pingpong_blk = dpu_hw_dsc_bind_pingpong_blk_1_2;
+	ops->dsc_check_config = dpu_hw_dsc_check_config_1_2;
 }
 
 /**
