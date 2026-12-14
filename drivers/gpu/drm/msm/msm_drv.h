@@ -221,6 +221,46 @@ int msm_register_mmu(struct drm_device *dev, struct msm_mmu *mmu);
 void msm_unregister_mmu(struct drm_device *dev, struct msm_mmu *mmu);
 
 struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_dev);
+struct msm_kms;
+void msm_kms_handoff_unmap(struct msm_kms *kms);
+
+/*
+ * Keeping the display the firmware left lit (msm_handoff.c).
+ *
+ * The UEFI firmware leaves a DSI panel lit, with the DPU scanning out its
+ * framebuffer.  Instead of resetting MDSS at probe, keep that pipeline running
+ * until anything else needs the display hardware: the first modeset of any
+ * display, a DisplayPort controller resuming (which probing its connector
+ * does, just before the first modeset of a DRM client), system suspend,
+ * shutdown or teardown.  msm_handoff_end() then stops the pipeline and resets
+ * MDSS, and everything is initialised from scratch, as without this.
+ */
+struct msm_handoff {
+	struct device *mdss_dev;	/* whose core reset was skipped at probe */
+	bool candidate;		/* until the handoff is abandoned or ends */
+	bool active;		/* the firmware pipeline was found, its resources are held */
+	struct msm_kms *kms;	/* holding them */
+	phys_addr_t fb_base;	/* firmware scanout buffer, identity-mapped until the end */
+	size_t fb_size;
+	struct msm_mmu *mmu;	/* set when it is mapped */
+	struct drm_mm_node fb_node;
+	/* the display controller's clocks by index, held from the MDSS probe on */
+	struct clk *dpu_clks[8];
+	/* the firmware timing engine, to time the IOMMU attach into blanking */
+	void __iomem *line_count;
+	u32 blank_start, blank_end;	/* lines early in its vertical front porch */
+};
+
+extern struct msm_handoff msm_handoff;
+bool msm_handoff_allowed(struct device *mdss_dev);
+bool msm_handoff_owns(struct device *mdss_dev);
+bool msm_handoff_fw_fb(phys_addr_t *base, size_t *size);
+int msm_handoff_hold_dpu_clocks(struct device *mdss_dev);
+void msm_handoff_release_dpu_clocks(void);
+void msm_handoff_wait_blank(void);
+void msm_handoff_start(struct msm_kms *kms);
+void msm_handoff_end(void);
+void msm_mdss_handoff_reset(struct device *mdss_dev);
 bool msm_use_mmu(struct drm_device *dev);
 
 int msm_ioctl_gem_submit(struct drm_device *dev, void *data,
@@ -303,6 +343,8 @@ bool msm_dsi_is_master_dsi(struct msm_dsi *msm_dsi);
 bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi);
 struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi);
 const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi);
+void msm_dsi_handoff_hold(struct msm_dsi *msm_dsi);
+void msm_dsi_handoff_release(struct msm_dsi *msm_dsi);
 #else
 static inline void __init msm_dsi_register(void)
 {
@@ -339,6 +381,14 @@ static inline bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi)
 static inline struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi)
 {
 	return NULL;
+}
+
+static inline void msm_dsi_handoff_hold(struct msm_dsi *msm_dsi)
+{
+}
+
+static inline void msm_dsi_handoff_release(struct msm_dsi *msm_dsi)
+{
 }
 
 static inline const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)
