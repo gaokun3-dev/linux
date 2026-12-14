@@ -305,6 +305,32 @@ static void dpu_hw_intf_setup_prg_fetch(
 	DPU_REG_WRITE(c, INTF_CONFIG, fetch_enable);
 }
 
+static void dpu_hw_intf_get_vtotal(struct dpu_hw_intf *intf,
+				   struct dpu_hw_intf_vtotal *vtotal)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+
+	vtotal->hsync_period = DPU_REG_READ(c, INTF_HSYNC_CTL) >> 16;
+	vtotal->vsync_period = DPU_REG_READ(c, INTF_VSYNC_PERIOD_F0);
+	vtotal->fetch.enable = !!(DPU_REG_READ(c, INTF_CONFIG) & BIT(31));
+	vtotal->fetch.fetch_start = DPU_REG_READ(c, INTF_PROG_FETCH_START);
+}
+
+/*
+ * Unlike setup_timing_gen, which also rewrites INTF_CONFIG, INTF_CONFIG2 and
+ * the line counter enable, this only touches the two registers that depend on
+ * the vertical front porch, so it can retime a running timing engine.
+ */
+static void dpu_hw_intf_setup_vtotal(struct dpu_hw_intf *intf,
+				     const struct dpu_hw_intf_vtotal *vtotal)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+
+	DPU_REG_WRITE(c, INTF_VSYNC_PERIOD_F0, vtotal->vsync_period);
+	if (vtotal->fetch.enable)
+		DPU_REG_WRITE(c, INTF_PROG_FETCH_START, vtotal->fetch.fetch_start);
+}
+
 static void dpu_hw_intf_bind_pingpong_blk(
 		struct dpu_hw_intf *intf,
 		const enum dpu_pingpong pp)
@@ -643,6 +669,8 @@ struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 	c->ops.get_line_count = dpu_hw_intf_get_line_count;
 	c->ops.setup_misr = dpu_hw_intf_setup_misr;
 	c->ops.collect_misr = dpu_hw_intf_collect_misr;
+	c->ops.get_vtotal = dpu_hw_intf_get_vtotal;
+	c->ops.setup_vtotal = dpu_hw_intf_setup_vtotal;
 
 	if (mdss_rev->core_major_ver >= 5)
 		c->ops.bind_pingpong_blk = dpu_hw_intf_bind_pingpong_blk;
