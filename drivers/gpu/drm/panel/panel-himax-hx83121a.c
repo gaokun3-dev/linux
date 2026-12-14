@@ -748,24 +748,30 @@ static struct drm_dsc_config ppc357db1_4_dsc_cfg = {
 	.block_pred_enable = true,
 };
 
+/*
+ * The back porch is the firmware's: the UEFI drives the DSC modes with 60
+ * pixels per link, so the link it leaves running can be taken over as is.
+ * Both modes share the pixel clock, which needs the 60 Hz vertical total to
+ * be exactly twice the 120 Hz one.
+ */
 static const struct drm_display_mode ppc357db1_4_dsc_modes[] = {
 	{
-		.clock = (800 + 60 + 40 + 40) * 2 * (2560 + 154 + 4 + 18) * 120 / 1000,
+		.clock = (800 + 60 + 40 + 60) * 2 * (2560 + 154 + 4 + 18) * 120 / 1000,
 		.hdisplay = 800 * 2,
 		.hsync_start = (800 + 60) * 2,
 		.hsync_end = (800 + 60 + 40) * 2,
-		.htotal = (800 + 60 + 40 + 40) * 2,
+		.htotal = (800 + 60 + 40 + 60) * 2,
 		.vdisplay = 2560,
 		.vsync_start = 2560 + 154,
 		.vsync_end = 2560 + 154 + 4,
 		.vtotal = 2560 + 154 + 4 + 18,
 	},
 	{
-		.clock = (800 + 60 + 40 + 40) * 2 * (2560 + 2890 + 4 + 18) * 60 / 1000,
+		.clock = (800 + 60 + 40 + 60) * 2 * (2560 + 2890 + 4 + 18) * 60 / 1000,
 		.hdisplay = 800 * 2,
 		.hsync_start = (800 + 60) * 2,
 		.hsync_end = (800 + 60 + 40) * 2,
-		.htotal = (800 + 60 + 40 + 40) * 2,
+		.htotal = (800 + 60 + 40 + 60) * 2,
 		.vdisplay = 2560,
 		.vsync_start = 2560 + 2890,
 		.vsync_end = 2560 + 2890 + 4,
