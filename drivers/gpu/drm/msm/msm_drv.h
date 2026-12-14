@@ -236,7 +236,10 @@ void msm_kms_handoff_unmap(struct msm_kms *kms);
  * MDSS, and everything is initialised from scratch, as without this.
  *
  * With msm.fw_handoff=2, DisplayPort controllers resuming do not end it; the
- * MDSS reset at its end then sets up again those that are active.
+ * MDSS reset at its end then sets up again those that are active.  And the
+ * first modeset of the display takes the pipeline over as it runs, without
+ * stopping it, when it runs the mode asked for through the blocks assigned to
+ * it, but for the vertical front porch; see msm_handoff_adopt().
  */
 struct msm_handoff {
 	struct device *mdss_dev;	/* whose core reset was skipped at probe */
@@ -252,6 +255,8 @@ struct msm_handoff {
 	/* the firmware timing engine, to time the IOMMU attach into blanking */
 	void __iomem *line_count;
 	u32 blank_start, blank_end;	/* lines early in its vertical front porch */
+	/* the CRTCs of the commit taking the pipeline over, until it is taken */
+	u32 adopted_crtcs;
 };
 
 extern struct msm_handoff msm_handoff;
@@ -264,8 +269,15 @@ void msm_handoff_wait_blank(void);
 void msm_handoff_start(struct msm_kms *kms);
 void msm_handoff_end(void);
 bool msm_handoff_keeps_dp(void);
+bool msm_handoff_may_adopt(void);
 void msm_handoff_dp_resume_begin(void);
 void msm_handoff_dp_resume_end(void);
+void msm_handoff_end_locked(void);
+void msm_handoff_lock(void);
+void msm_handoff_unlock(void);
+bool msm_handoff_active_locked(void);
+void msm_handoff_adopt(u32 crtc_mask);
+void msm_handoff_commit_done(u32 crtc_mask);
 void msm_mdss_handoff_reset(struct device *mdss_dev);
 bool msm_use_mmu(struct drm_device *dev);
 

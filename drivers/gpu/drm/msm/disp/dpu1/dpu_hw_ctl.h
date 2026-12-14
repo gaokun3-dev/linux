@@ -233,6 +233,24 @@ struct dpu_hw_ctl_ops {
 		struct dpu_hw_intf_cfg *cfg);
 
 	/**
+	 * @check_intf_cfg: whether the ctl_path runs as @setup_intf_cfg leaves
+	 * a ctl_path that drives nothing else once called for each interface
+	 * of an encoder; 0 if so, else an error and what differs in the
+	 * message buffer
+	 * @ctx    : ctl path ctx pointer
+	 * @cfg    : interface config structure pointer, for one of them
+	 * @intf_mask : the interfaces (bits of INTF_x - INTF_0)
+	 * @merge_3d_mask : the 3D merge blocks they set up
+	 *		(bits of MERGE_3D_x - MERGE_3D_0)
+	 * @msg    : message buffer
+	 * @len    : size of @msg
+	 */
+	int (*check_intf_cfg)(struct dpu_hw_ctl *ctx,
+			      const struct dpu_hw_intf_cfg *cfg,
+			      u32 intf_mask, u32 merge_3d_mask,
+			      char *msg, size_t len);
+
+	/**
 	 * @reset_intf_cfg: reset ctl_path interface config
 	 * @ctx    : ctl path ctx pointer
 	 * @cfg    : interface config structure pointer
