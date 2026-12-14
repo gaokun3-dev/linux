@@ -77,6 +77,8 @@ struct dwc3_qcom {
 	struct platform_device	*dwc3;
 	struct clk		**clks;
 	int			num_clocks;
+	struct clk		*sleep_clk;
+	bool			sleep_clk_kept;
 	struct reset_control	*resets;
 	struct dwc3_qcom_port	ports[DWC3_QCOM_MAX_PORTS];
 	u8			num_ports;
@@ -491,8 +493,20 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup, bool system)
 			dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
 	}
 
-	for (i = qcom->num_clocks - 1; i >= 0; i--)
+	/*
+	 * Keep the sleep clock running while armed for wakeup. Without it, a
+	 * suspended (U3) port cannot be resumed once the SoC has gone through
+	 * XO shutdown: the port stays in the Resume state and the controller
+	 * stops responding. The Windows driver stack also keeps this clock on
+	 * in its wake-armed low power states, to detect wakeup with CXO off.
+	 */
+	qcom->sleep_clk_kept = wakeup && qcom->sleep_clk &&
+			      dwc3_qcom_is_host(qcom);
+	for (i = qcom->num_clocks - 1; i >= 0; i--) {
+		if (qcom->sleep_clk_kept && qcom->clks[i] == qcom->sleep_clk)
+			continue;
 		clk_disable_unprepare(qcom->clks[i]);
+	}
 
 	ret = dwc3_qcom_interconnect_disable(qcom);
 	if (ret)
@@ -525,13 +539,21 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 		dwc3_qcom_disable_interrupts(qcom);
 
 	for (i = 0; i < qcom->num_clocks; i++) {
+		if (qcom->sleep_clk_kept && qcom->clks[i] == qcom->sleep_clk)
+			continue;
+
 		ret = clk_prepare_enable(qcom->clks[i]);
 		if (ret < 0) {
-			while (--i >= 0)
+			while (--i >= 0) {
+				if (qcom->sleep_clk_kept &&
+				    qcom->clks[i] == qcom->sleep_clk)
+					continue;
 				clk_disable_unprepare(qcom->clks[i]);
+			}
 			return ret;
 		}
 	}
+	qcom->sleep_clk_kept = false;
 
 	ret = dwc3_qcom_interconnect_enable(qcom);
 	if (ret)
@@ -835,6 +857,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		goto reset_assert;
 	}
 
+	i = of_property_match_string(np, "clock-names", "sleep");
+	if (i >= 0 && i < qcom->num_clocks)
+		qcom->sleep_clk = qcom->clks[i];
+
 	qcom->qscratch_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(qcom->qscratch_base)) {
 		ret = PTR_ERR(qcom->qscratch_base);
@@ -953,6 +979,17 @@ static int __maybe_unused dwc3_qcom_pm_freeze(struct device *dev)
 	ret = dwc3_qcom_suspend(qcom, device_may_wakeup(dev), false);
 	if (ret)
 		return ret;
+
+	/*
+	 * Hibernation is D3, where the sleep clock goes off too. Keeping it
+	 * would also leave the image counting it as running, while the kernel
+	 * that loads the image may have turned it off: the restore would then
+	 * not enable it again.
+	 */
+	if (qcom->sleep_clk_kept) {
+		clk_disable_unprepare(qcom->sleep_clk);
+		qcom->sleep_clk_kept = false;
+	}
 
 	qcom->pm_suspended = true;
 
