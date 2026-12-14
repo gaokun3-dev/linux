@@ -69,6 +69,16 @@ struct msm_kms_funcs {
 	int (*check_mode_changed)(struct msm_kms *kms, struct drm_atomic_commit *state);
 
 	/**
+	 * @check_fastset:
+	 *
+	 * Called after drm_atomic_helper_check_modeset(), before the CRTCs
+	 * and planes are checked: clear &drm_crtc_state.mode_changed where
+	 * the hardware takes the new mode without a modeset, which the
+	 * commit then applies.
+	 */
+	int (*check_fastset)(struct msm_kms *kms, struct drm_atomic_commit *state);
+
+	/**
 	 * Prepare for atomic commit.  This is called after any previous
 	 * (async or otherwise) commit has completed.
 	 */
