@@ -1225,6 +1225,60 @@ int iris_set_frame_qp(struct iris_inst *inst, enum platform_inst_fw_cap_type cap
 				     &hfi_val, sizeof(u32));
 }
 
+/*
+ * Without frame rate control the I, P and B frame QPs are the QPs the frames
+ * are coded with: send all three, also when the client changes one while
+ * streaming. With rate control, the QPs the client set are where the rate
+ * control starts, and later changes are left to it. The firmware takes them
+ * as HFI_PROPERTY_CONFIG_VENC_FRAME_QP, as downstream msm_vidc sends them.
+ */
+int iris_set_frame_qp_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
+{
+	static const u32 enable[] = { HFI_QP_ENABLE_I, HFI_QP_ENABLE_P, HFI_QP_ENABLE_B };
+	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+	bool rc_off = !inst->fw_caps[FRAME_RC_ENABLE].value;
+	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
+	struct hfi_quantization_v2 qp = {};
+	enum platform_inst_fw_cap_type qp_cap[3];
+	u32 i;
+
+	if (inst->codec == V4L2_PIX_FMT_H264) {
+		qp_cap[0] = I_FRAME_QP_H264;
+		qp_cap[1] = P_FRAME_QP_H264;
+		qp_cap[2] = B_FRAME_QP_H264;
+	} else if (inst->codec == V4L2_PIX_FMT_HEVC) {
+		qp_cap[0] = I_FRAME_QP_HEVC;
+		qp_cap[1] = P_FRAME_QP_HEVC;
+		qp_cap[2] = B_FRAME_QP_HEVC;
+	} else {
+		return 0;
+	}
+
+	/* a control of the other codec */
+	if (cap_id != qp_cap[0] && cap_id != qp_cap[1] && cap_id != qp_cap[2])
+		return 0;
+
+	if (!rc_off && vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx)))
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(qp_cap); i++) {
+		qp.qp_packed |= inst->fw_caps[qp_cap[i]].value << (8 * i);
+		if (rc_off || (inst->fw_caps[qp_cap[i]].flags & CAP_FLAG_CLIENT_SET))
+			qp.enable |= enable[i];
+	}
+
+	if (!qp.enable)
+		return 0;
+
+	qp.layer_id = HFI_LAYER_ID_ALL;
+
+	return hfi_ops->session_set_property(inst, hfi_id,
+					     HFI_HOST_FLAGS_NONE,
+					     iris_get_port_info(inst, cap_id),
+					     HFI_PAYLOAD_STRUCTURE,
+					     &qp, sizeof(qp));
+}
+
 int iris_set_qp_range(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
 {
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;

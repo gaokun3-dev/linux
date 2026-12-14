@@ -783,6 +783,15 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		packet->shdr.hdr.size += sizeof(*range);
 		break;
 	}
+	case HFI_PROPERTY_CONFIG_VENC_FRAME_QP: {
+		struct hfi_quantization_v2 *in = pdata, *qp = prop_data;
+
+		qp->qp_packed = in->qp_packed;
+		qp->layer_id = in->layer_id;
+		qp->enable = in->enable;
+		packet->shdr.hdr.size += sizeof(*qp);
+		break;
+	}
 	case HFI_PROPERTY_CONFIG_FRAME_RATE: {
 		struct hfi_framerate *frate = prop_data;
 		struct hfi_framerate *in = pdata;
