@@ -160,7 +160,12 @@ static int sdam_probe(struct platform_device *pdev)
 	sdam->sdam_config.owner = THIS_MODULE;
 	sdam->sdam_config.add_legacy_fixed_of_cells = true;
 	sdam->sdam_config.stride = 1;
-	sdam->sdam_config.size = sdam->size;
+	/*
+	 * Users address the SDAM by register offset: the memory starts at
+	 * SDAM_MEM_START and the PBS trigger registers follow it. Cover the
+	 * whole register window and leave the checks to sdam_is_valid().
+	 */
+	sdam->sdam_config.size = sdam_regmap_config.max_register + 1;
 	sdam->sdam_config.word_size = 1;
 	sdam->sdam_config.reg_read = sdam_read;
 	sdam->sdam_config.reg_write = sdam_write;
