@@ -175,6 +175,7 @@
 #define HFI_PROPERTY_CONFIG_VENC_USELTRFRAME			0x200600a
 #define HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER	0x2006008
 #define HFI_PROPERTY_CONFIG_VENC_HIER_P_ENH_LAYER		0x200600b
+#define HFI_PROPERTY_CONFIG_VENC_FRAME_QP			0x2006012
 
 struct hfi_pkt_hdr {
 	u32 size;
@@ -478,12 +479,21 @@ struct hfi_h264_entropy_control {
 	u32 cabac_model;
 };
 
+/*
+ * qp_packed holds the I, P and B frame QPs in bits 7:0, 15:8 and 23:16;
+ * enable tells which of them to apply.
+ */
 struct hfi_quantization_v2 {
 	u32 qp_packed;
 	u32 layer_id;
 	u32 enable;
 	u32 reserved[3];
 };
+
+#define HFI_QP_ENABLE_I				0x1
+#define HFI_QP_ENABLE_P				0x2
+#define HFI_QP_ENABLE_B				0x4
+#define HFI_LAYER_ID_ALL			0xff
 
 struct hfi_quantization_range_v2 {
 	struct hfi_quantization_v2 min_qp;
