@@ -58,11 +58,12 @@ bool dpu_use_virtual_planes = true;
 module_param(dpu_use_virtual_planes, bool, 0);
 
 static bool dpu_vfp_fastset = true;
-MODULE_PARM_DESC(vfp_fastset, "Change the vertical front porch of a running DSI video mode display without a modeset (default: true)");
+MODULE_PARM_DESC(vfp_fastset, "Change the vertical front porch of a running DSI video mode display without a modeset (default: true); fw_handoff=2 changes the frame length once at takeover regardless");
 module_param_named(vfp_fastset, dpu_vfp_fastset, bool, 0644);
 
 static int dpu_kms_hw_init(struct msm_kms *kms);
 static void dpu_kms_handoff_end(struct msm_kms *kms);
+static bool dpu_kms_handoff_release(struct msm_kms *kms);
 static void _dpu_kms_mmu_destroy(struct dpu_kms *dpu_kms);
 
 #ifdef CONFIG_DEBUG_FS
@@ -1107,6 +1108,7 @@ static const struct msm_kms_funcs kms_funcs = {
 	.wait_flush      = dpu_kms_wait_flush,
 	.complete_commit = dpu_kms_complete_commit,
 	.handoff_end     = dpu_kms_handoff_end,
+	.handoff_release = dpu_kms_handoff_release,
 	.enable_vblank   = dpu_kms_enable_vblank,
 	.disable_vblank  = dpu_kms_disable_vblank,
 	.destroy         = dpu_kms_destroy,
@@ -1384,6 +1386,30 @@ static void dpu_kms_handoff_end(struct msm_kms *kms)
 	dpu_kms_handoff_drop(dpu_kms);
 	pm_runtime_put(&dpu_kms->pdev->dev);
 	DRM_INFO("stopped the display the firmware left lit\n");
+}
+
+/*
+ * The pipeline the firmware left running was taken over (msm_handoff_adopt())
+ * and the commit that did it is through the commit tail.  Once the hardware
+ * took its flush, its planes and their memory bandwidth replace the firmware
+ * framebuffer, and the encoder holds the DPU powered: drop what
+ * dpu_kms_handoff_hold() held; the DSI links took theirs over.  Until then,
+ * as after a flush that timed out, keep it all.  Once the encoder is disabled,
+ * the pipeline is stopped and nothing needs it either.
+ */
+static bool dpu_kms_handoff_release(struct msm_kms *kms)
+{
+	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
+	struct drm_encoder *encoder;
+
+	drm_for_each_encoder(encoder, dpu_kms->dev)
+		if (dpu_encoder_fw_adopt_pending(encoder))
+			return false;
+
+	dpu_kms_handoff_drop(dpu_kms);
+	pm_runtime_put(&dpu_kms->pdev->dev);
+
+	return true;
 }
 
 static int dpu_kms_hw_init(struct msm_kms *kms)
