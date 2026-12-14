@@ -766,6 +766,7 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 			struct msm_dsi_phy_shared_timings *shared_timings)
 {
 	struct device *dev;
+	bool adopt;
 	int ret;
 
 	if (!phy || !phy->cfg->ops.enable)
@@ -773,18 +774,27 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 
 	dev = &phy->pdev->dev;
 
-	ret = pm_runtime_resume_and_get(dev);
-	if (ret) {
-		DRM_DEV_ERROR(dev, "%s: resume failed, %d\n",
-			__func__, ret);
-		goto res_en_fail;
-	}
+	/* without the references to take over, start the PHY from scratch */
+	adopt = phy->adopt && msm_dsi_phy_can_adopt(phy);
+	phy->adopt = adopt;
 
-	ret = regulator_bulk_enable(phy->cfg->num_regulators, phy->supplies);
-	if (ret) {
-		DRM_DEV_ERROR(dev, "%s: regulator enable failed, %d\n",
-			__func__, ret);
-		goto reg_en_fail;
+	if (adopt) {
+		/* the runtime PM and supplies held for the link become ours */
+		phy->handoff_held = false;
+	} else {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret) {
+			DRM_DEV_ERROR(dev, "%s: resume failed, %d\n",
+				      __func__, ret);
+			goto res_en_fail;
+		}
+
+		ret = regulator_bulk_enable(phy->cfg->num_regulators, phy->supplies);
+		if (ret) {
+			DRM_DEV_ERROR(dev, "%s: regulator enable failed, %d\n",
+				      __func__, ret);
+			goto reg_en_fail;
+		}
 	}
 
 	ret = phy->cfg->ops.enable(phy, clk_req);
@@ -795,6 +805,18 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 
 	memcpy(shared_timings, &phy->timing.shared_timings,
 	       sizeof(*shared_timings));
+
+	/*
+	 * Taken over as it runs: the PLL keeps its rate and state, and
+	 * becomes the PLL the link clocks prepared, see
+	 * msm_dsi_phy_set_adopt().
+	 */
+	if (adopt) {
+		phy->cfg->ops.handoff_adopt(phy);
+		phy->handoff = false;
+		phy->adopt = false;
+		return 0;
+	}
 
 	/*
 	 * Resetting DSI PHY silently changes its PLL registers to reset status,
@@ -817,6 +839,12 @@ pll_restor_fail:
 	if (phy->cfg->ops.disable)
 		phy->cfg->ops.disable(phy);
 phy_en_fail:
+	if (adopt) {
+		/* still held for the link, until the handoff drops them */
+		phy->handoff_held = true;
+		phy->adopt = false;
+		return ret;
+	}
 	regulator_bulk_disable(phy->cfg->num_regulators, phy->supplies);
 reg_en_fail:
 	pm_runtime_put(dev);
@@ -838,12 +866,43 @@ void msm_dsi_phy_handoff_end(struct msm_dsi_phy *phy)
 	if (phy->cfg->ops.handoff_end)
 		phy->cfg->ops.handoff_end(phy);
 	phy->handoff = false;
+	phy->adopt = false;
 
 	if (phy->handoff_held) {
 		regulator_bulk_disable(phy->cfg->num_regulators, phy->supplies);
 		pm_runtime_put(&phy->pdev->dev);
 		phy->handoff_held = false;
 	}
+}
+
+/**
+ * msm_dsi_phy_set_adopt() - take over the PHY the firmware left on at the next
+ *	enable, as it runs
+ * @phy: PHY
+ *
+ * The next msm_dsi_phy_enable() computes the timing for the host but neither
+ * resets nor programs the PHY or its PLL, and takes the runtime PM, supplies
+ * and PLL bias held for the firmware's link as its own, see
+ * msm_dsi_phy_ops.handoff_adopt.  The host must not reset the PHY either
+ * (msm_dsi_phy_adopting()).
+ */
+void msm_dsi_phy_set_adopt(struct msm_dsi_phy *phy)
+{
+	if (phy && phy->handoff)
+		phy->adopt = true;
+}
+
+/* Whether the next enable takes the PHY over, see msm_dsi_phy_set_adopt() */
+bool msm_dsi_phy_adopting(struct msm_dsi_phy *phy)
+{
+	return phy && phy->adopt;
+}
+
+/* Whether the PHY the firmware left on is held, for it to be taken over */
+bool msm_dsi_phy_can_adopt(struct msm_dsi_phy *phy)
+{
+	return phy && phy->handoff && phy->handoff_held &&
+	       phy->cfg->ops.handoff_adopt;
 }
 
 void msm_dsi_phy_disable(struct msm_dsi_phy *phy)
