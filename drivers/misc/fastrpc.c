@@ -1695,6 +1695,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	struct fastrpc_phy_page pages[1];
 	struct fastrpc_map *map = NULL;
 	struct fastrpc_buf *imem = NULL;
+	void *file = NULL;
 	int memlen;
 	int err;
 	struct {
@@ -1742,6 +1743,19 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 		err = fastrpc_map_create(fl, init.filefd, init.filelen, 0, &map, true, 0);
 		if (err)
 			goto err;
+	} else if (init.filelen) {
+		/*
+		 * Without an fd, the file goes into the invoke message. This is a
+		 * kernel invoke, which copies its buffers with memcpy(), so the
+		 * file has to be in kernel memory, as the name of a static
+		 * process is.
+		 */
+		file = vmemdup_user(u64_to_user_ptr(init.file), init.filelen);
+		if (IS_ERR(file)) {
+			err = PTR_ERR(file);
+			file = NULL;
+			goto err;
+		}
 	}
 
 	memlen = ALIGN(max(INIT_FILELEN_MAX, (int)init.filelen * 4),
@@ -1760,7 +1774,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	args[1].length = inbuf.namelen;
 	args[1].fd = -1;
 
-	args[2].ptr = (u64) init.file;
+	args[2].ptr = file ? (u64)(uintptr_t)file : init.file;
 	args[2].length = inbuf.filelen;
 	args[2].fd = init.filefd;
 
@@ -1788,6 +1802,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	if (err)
 		goto err_invoke;
 
+	kvfree(file);
 	kfree(args);
 
 	return 0;
@@ -1798,6 +1813,7 @@ err_invoke:
 err_alloc:
 	fastrpc_map_put(map);
 err:
+	kvfree(file);
 	kfree(args);
 
 	return err;
