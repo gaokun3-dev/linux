@@ -9,6 +9,7 @@
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/kthread.h>
 #include <linux/seq_file.h>
 
@@ -62,6 +63,14 @@
 
 /* timeout in frames waiting for frame done */
 #define DPU_ENCODER_FRAME_DONE_TIMEOUT_FRAMES 5
+
+/*
+ * Lines kept between a change of the frame length and the frame events it
+ * moves, see dpu_encoder_retime()
+ */
+#define DPU_RETIME_MARGIN_LINES		64
+/* Frames of the shorter mode to find a point to shorten the DSI frame in */
+#define DPU_RETIME_WAIT_FRAMES		3
 
 /**
  * enum dpu_enc_rc_events - events for resource control state machine
@@ -196,6 +205,9 @@ struct dpu_encoder_virt {
 
 	struct mutex enc_lock;
 	DECLARE_BITMAP(frame_busy_mask, MAX_PHYS_ENCODERS_PER_VIRTUAL);
+
+	bool retime_dsi_pending;
+	struct drm_display_mode retime_dsi_mode;
 
 	atomic_t frame_done_timeout_ms;
 	atomic_t frame_done_timeout_cnt;
@@ -1412,6 +1424,8 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 
 	mutex_lock(&dpu_enc->enc_lock);
 	dpu_enc->enabled = false;
+	/* the DSI hosts get their whole timing when they are enabled again */
+	dpu_enc->retime_dsi_pending = false;
 
 	trace_dpu_enc_disable(DRMID(drm_enc));
 
@@ -2180,6 +2194,479 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 	}
 
 	DPU_ATRACE_END("encoder_kickoff");
+}
+
+/* The DSI of a video mode encoder, the master link with bonded DSI */
+static struct msm_dsi *dpu_encoder_retime_dsi(struct dpu_encoder_virt *dpu_enc)
+{
+	struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
+	unsigned int index = dpu_enc->disp_info.h_tile_instance[0];
+
+	if (dpu_enc->disp_info.intf_type != INTF_DSI ||
+	    dpu_enc->disp_info.is_cmd_mode ||
+	    index >= ARRAY_SIZE(priv->kms->dsi))
+		return NULL;
+
+	return priv->kms->dsi[index];
+}
+
+/*
+ * The line at which the frame ends, or the timing engine starts to fetch the
+ * next one, whichever comes first
+ */
+static u32 dpu_encoder_retime_end_line(const struct dpu_hw_intf_vtotal *vtotal)
+{
+	u32 end = vtotal->vsync_period / vtotal->hsync_period;
+
+	if (vtotal->fetch.enable && vtotal->fetch.fetch_start)
+		end = min(end, (vtotal->fetch.fetch_start - 1) /
+			       vtotal->hsync_period);
+
+	return end;
+}
+
+/**
+ * dpu_encoder_check_retime - whether a running encoder can change from one
+ *	mode to another without a modeset
+ * @drm_enc:	encoder
+ * @old_mode:	mode the encoder runs
+ * @new_mode:	new mode, which differs from @old_mode in the vertical front
+ *		porch alone
+ *
+ * Return: whether dpu_encoder_retime() can apply @new_mode: a DSI video mode
+ * display whose interfaces and DSI hosts only change their frame length.
+ */
+bool dpu_encoder_check_retime(struct drm_encoder *drm_enc,
+			      const struct drm_display_mode *old_mode,
+			      const struct drm_display_mode *new_mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_dsi *msm_dsi = dpu_encoder_retime_dsi(dpu_enc);
+	unsigned int i;
+
+	if (!msm_dsi || !dpu_enc->num_phys_encs || !new_mode->clock)
+		return false;
+
+	/*
+	 * The change is timed into the active area, away from its start and
+	 * from the end of both frames: leave some room in between.
+	 */
+	if (new_mode->vdisplay < 4 * DPU_RETIME_MARGIN_LINES)
+		return false;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (!phys->ops.check_retime || !phys->ops.prepare_retime ||
+		    phys->ops.check_retime(phys, old_mode, new_mode))
+			return false;
+	}
+
+	return !msm_dsi_check_retime(msm_dsi, old_mode, new_mode);
+}
+
+/*
+ * Write the frame length of every interface. The registers are double
+ * buffered: they take effect at the frame boundary after the next CTL flush,
+ * so flush the interfaces with the commit that carries the new mode, as
+ * dpu_encoder_phys_vid_enable() does.
+ */
+static void dpu_encoder_retime_write_intfs(struct dpu_encoder_virt *dpu_enc,
+					   const struct dpu_hw_intf_vtotal *vtotal)
+{
+	unsigned int i;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+		struct dpu_hw_ctl *ctl = phys->hw_ctl;
+
+		phys->hw_intf->ops.setup_vtotal(phys->hw_intf, &vtotal[i]);
+
+		/* before DPU 5.0 the hardware flushes the master alone */
+		if (phys->ops.needs_single_flush &&
+		    phys->ops.needs_single_flush(phys) &&
+		    phys->split_role == ENC_ROLE_SLAVE)
+			continue;
+		if (ctl && ctl->ops.update_pending_flush_intf)
+			ctl->ops.update_pending_flush_intf(ctl,
+							   phys->hw_intf->idx);
+	}
+}
+
+struct dpu_encoder_retime_wait {
+	u32 line;
+	u32 attempts;
+	bool stopped;
+	u64 elapsed;
+	u64 t0;
+	unsigned long flags;
+};
+
+/*
+ * Wait until the master interface scans lines @lo..@hi, or its timing engine
+ * is stopped, then return true with the encoder spinlock held and interrupts
+ * off. Return false if that does not happen within a few frames.
+ */
+static bool dpu_encoder_retime_wait(struct dpu_encoder_virt *dpu_enc,
+				    struct dpu_hw_intf *intf, u32 lo, u32 hi,
+				    u32 vtotal, u64 line_ns,
+				    struct dpu_encoder_retime_wait *w)
+{
+	u64 frame_ns = line_ns * vtotal;
+	struct dpu_hw_intf_status status;
+	u64 start = ktime_get_ns();
+
+	w->attempts = 0;
+
+	for (;;) {
+		u32 lines;
+
+		intf->ops.get_status(intf, &status);
+		w->stopped = !status.is_en;
+		w->line = intf->ops.get_line_count(intf);
+
+		if (w->stopped || (w->line >= lo && w->line <= hi)) {
+			spin_lock_irqsave(&dpu_enc->enc_spinlock, w->flags);
+			w->t0 = ktime_get_ns();
+			w->attempts++;
+
+			w->line = intf->ops.get_line_count(intf);
+			if (w->stopped || (w->line >= lo && w->line <= hi))
+				return true;
+
+			spin_unlock_irqrestore(&dpu_enc->enc_spinlock, w->flags);
+		}
+
+		w->elapsed = ktime_get_ns() - start;
+		if (w->elapsed > DPU_RETIME_WAIT_FRAMES * frame_ns)
+			return false;
+
+		/* sleep until the interface gets back to the first line */
+		if (w->line < lo)
+			lines = lo - w->line;
+		else
+			lines = vtotal - min(w->line, vtotal) + lo;
+		lines = min(lines, vtotal);
+
+		usleep_range(div_u64(lines * line_ns, NSEC_PER_USEC) + 1,
+			     div_u64(lines * line_ns, NSEC_PER_USEC) + 200);
+	}
+}
+
+/*
+ * dpu_encoder_retime_locked - change the frame length of a running video mode
+ *	display, without a modeset
+ * @dpu_enc:	encoder, with its interfaces and DSI hosts set up, and its
+ *		enc_lock held
+ * @mode:	new mode, which differs in the vertical front porch alone from
+ *		the one the hardware runs, see dpu_encoder_check_retime()
+ *
+ * Called before the commit that carries @mode is kicked off. The frame length
+ * and the programmable fetch start of the interfaces are double buffered and
+ * take effect at the frame boundary after the commit's CTL flush. The vertical
+ * total of the DSI hosts takes effect at once: a DSI host whose frame is
+ * longer than that of its interface follows the interface's vertical sync,
+ * but one whose frame ends first hangs the CTL, and so does a vertical total
+ * written below the line the DSI host has reached. So a longer frame is
+ * written to the DSI hosts here, before the interfaces take it; a shorter one
+ * only after the interfaces have taken it, in dpu_encoder_retime_finish().
+ *
+ * The change is checked again against the mode the encoder runs, and the old
+ * frame length is read from the interfaces, which the last modeset or change
+ * programmed. Commands to the panel are held off meanwhile. The encoder and
+ * the DSI hosts keep @mode for the next time they are enabled.
+ *
+ * Return: 0 if the new timing was written or already runs, an error if
+ * nothing was written.
+ */
+static int dpu_encoder_retime_locked(struct dpu_encoder_virt *dpu_enc,
+				     const struct drm_display_mode *mode)
+{
+	struct dpu_hw_intf_vtotal old_regs[MAX_PHYS_ENCODERS_PER_VIRTUAL];
+	struct dpu_hw_intf_vtotal new_regs[MAX_PHYS_ENCODERS_PER_VIRTUAL];
+	struct dpu_encoder_phys *master = dpu_enc->cur_master;
+	struct dpu_hw_intf *intf, *slave_intf = NULL;
+	struct msm_dsi *msm_dsi;
+	u32 old_vtotal, new_vtotal, line, slave_line = 0, line_after;
+	u64 irqoff_ns, t0;
+	unsigned long flags;
+	bool longer, ok = true;
+	unsigned int i, m = 0;
+	int ret;
+
+	lockdep_assert_held(&dpu_enc->enc_lock);
+
+	msm_dsi = dpu_encoder_retime_dsi(dpu_enc);
+	if (!master || !msm_dsi || !mode->clock || !mode->htotal)
+		return -EINVAL;
+
+	if (master->cached_mode.vtotal == mode->vtotal)
+		return 0;
+
+	if (!dpu_encoder_check_retime(&dpu_enc->base, &master->cached_mode, mode))
+		return -EINVAL;
+
+	/* everything that may sleep or fail goes first */
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (!phys->ops.prepare_retime)
+			return -EOPNOTSUPP;
+
+		ret = phys->ops.prepare_retime(phys, mode, &new_regs[i]);
+		if (ret)
+			return ret;
+
+		phys->hw_intf->ops.get_vtotal(phys->hw_intf, &old_regs[i]);
+
+		if (phys == master)
+			m = i;
+		else if (!slave_intf)
+			slave_intf = phys->hw_intf;
+	}
+
+	intf = master->hw_intf;
+	old_vtotal = old_regs[m].vsync_period / old_regs[m].hsync_period;
+	new_vtotal = new_regs[m].vsync_period / new_regs[m].hsync_period;
+	longer = new_vtotal > old_vtotal;
+
+	ret = msm_dsi_retime_begin(msm_dsi, mode);
+	if (ret) {
+		DPU_ERROR_ENC_RATELIMITED(dpu_enc,
+					  "DSI cannot change the frame length: %d\n",
+					  ret);
+		return ret;
+	}
+
+	/* a shorter frame waits for the interfaces, see above */
+	dpu_enc->retime_dsi_pending = false;
+
+	spin_lock_irqsave(&dpu_enc->enc_spinlock, flags);
+	t0 = ktime_get_ns();
+	line = intf->ops.get_line_count(intf);
+	if (slave_intf)
+		slave_line = slave_intf->ops.get_line_count(slave_intf);
+
+	if (longer && !msm_dsi_retime_commit(msm_dsi))
+		ok = false;
+	dpu_encoder_retime_write_intfs(dpu_enc, new_regs);
+
+	/* the writes reach the hardware before the line counter is read */
+	wmb();
+	line_after = intf->ops.get_line_count(intf);
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++)
+		dpu_enc->phys_encs[i]->cached_mode = *mode;
+
+	irqoff_ns = ktime_get_ns() - t0;
+	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, flags);
+
+	/* the DSI hosts take @mode for the next time they are enabled */
+	msm_dsi_retime_end(msm_dsi, true);
+
+	if (!longer) {
+		drm_mode_copy(&dpu_enc->retime_dsi_mode, mode);
+		dpu_enc->retime_dsi_pending = true;
+	}
+
+	/* what was written; the interfaces take it with the flush */
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_hw_intf *phys_intf = dpu_enc->phys_encs[i]->hw_intf;
+		struct dpu_hw_intf_vtotal hw;
+
+		phys_intf->ops.get_vtotal(phys_intf, &hw);
+		if (hw.vsync_period != new_regs[i].vsync_period ||
+		    (new_regs[i].fetch.enable &&
+		     hw.fetch.fetch_start != new_regs[i].fetch.fetch_start))
+			ok = false;
+	}
+
+	trace_dpu_enc_retime(DRMID(&dpu_enc->base), 0, old_vtotal, new_vtotal,
+			     line, slave_line, line_after, 1, irqoff_ns,
+			     false, false);
+
+	if (!ok)
+		DPU_ERROR_ENC(dpu_enc, "frame length %u -> %u: the registers read back wrong\n",
+			      old_vtotal, new_vtotal);
+
+	return 0;
+}
+
+/*
+ * dpu_encoder_retime_finish_locked - shorten the frame of the DSI hosts after
+ *	the interfaces took a shorter frame, see dpu_encoder_retime_locked()
+ * @dpu_enc:	encoder, enabled, with its enc_lock held
+ *
+ * The DSI hosts run a longer frame than the interfaces until then, which they
+ * follow. Write their vertical total while the master interface scans the
+ * active area of the new frame, away from its start, to stay clear of a DSI
+ * host that lags its interface, and from the end of the frame and the fetch of
+ * the next one. If the line counter does not get there within a few frames,
+ * leave the DSI hosts with the longer frame: they take the new one the next
+ * time they are enabled.
+ */
+static void dpu_encoder_retime_finish_locked(struct dpu_encoder_virt *dpu_enc)
+{
+	const struct drm_display_mode *mode = &dpu_enc->retime_dsi_mode;
+	struct dpu_encoder_phys *master = dpu_enc->cur_master;
+	struct dpu_hw_intf *intf, *slave_intf = NULL;
+	struct dpu_encoder_retime_wait w;
+	struct dpu_hw_intf_vtotal regs;
+	struct msm_dsi *msm_dsi;
+	u32 vtotal, vactive_start, vactive_end, end, lo, hi;
+	u32 slave_line = 0, line_after;
+	u64 line_ns, irqoff_ns;
+	bool ok = true;
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&dpu_enc->enc_lock);
+
+	if (!dpu_enc->retime_dsi_pending)
+		return;
+
+	msm_dsi = dpu_encoder_retime_dsi(dpu_enc);
+	if (!master || !msm_dsi || !master->hw_ctl) {
+		dpu_enc->retime_dsi_pending = false;
+		return;
+	}
+
+	/* the interfaces have not taken the shorter frame yet: next commit */
+	if (master->hw_ctl->ops.get_flush_register &&
+	    master->hw_ctl->ops.get_flush_register(master->hw_ctl))
+		return;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++)
+		if (dpu_enc->phys_encs[i] != master && !slave_intf)
+			slave_intf = dpu_enc->phys_encs[i]->hw_intf;
+
+	intf = master->hw_intf;
+	intf->ops.get_vtotal(intf, &regs);
+	if (!regs.hsync_period) {
+		DPU_ERROR_ENC(dpu_enc, "cannot shorten the DSI frame: no line length\n");
+		dpu_enc->retime_dsi_pending = false;
+		return;
+	}
+	vtotal = regs.vsync_period / regs.hsync_period;
+
+	/* the line counter is 1 at the start of the vertical sync */
+	vactive_start = mode->vtotal - mode->vsync_start + 1;
+	vactive_end = vactive_start + mode->vdisplay - 1;
+	end = dpu_encoder_retime_end_line(&regs);
+	lo = vactive_start + DPU_RETIME_MARGIN_LINES;
+	hi = end > DPU_RETIME_MARGIN_LINES ?
+	     min(vactive_end, end - DPU_RETIME_MARGIN_LINES) : 0;
+	if (lo > hi || vtotal != mode->vtotal) {
+		DPU_ERROR_ENC(dpu_enc, "cannot shorten the DSI frame to %u (interfaces %u, lines %u..%u)\n",
+			      mode->vtotal, vtotal, lo, hi);
+		dpu_enc->retime_dsi_pending = false;
+		return;
+	}
+
+	ret = msm_dsi_retime_begin(msm_dsi, mode);
+	if (ret) {
+		/* a DSI host turned off is set up anew when it comes back */
+		DPU_ERROR_ENC_RATELIMITED(dpu_enc,
+					  "DSI cannot shorten its frame: %d\n",
+					  ret);
+		dpu_enc->retime_dsi_pending = false;
+		return;
+	}
+
+	line_ns = DIV_ROUND_UP_ULL((u64)mode->htotal * NSEC_PER_MSEC,
+				   mode->clock);
+	if (!dpu_encoder_retime_wait(dpu_enc, intf, lo, hi, vtotal, line_ns,
+				     &w)) {
+		/*
+		 * A write at any other line may hang the CTL, while a longer
+		 * DSI frame follows the interfaces: leave it until the DSI
+		 * hosts are next enabled, with @mode.
+		 */
+		msm_dsi_retime_end(msm_dsi, false);
+		dpu_enc->retime_dsi_pending = false;
+		trace_dpu_enc_retime(DRMID(&dpu_enc->base), 1, vtotal, vtotal,
+				     w.line, 0, w.line, w.attempts, 0, false,
+				     true);
+		DPU_ERROR_ENC(dpu_enc, "DSI frame length %u not changed: line %u out of %u..%u for %llu us\n",
+			      vtotal, w.line, lo, hi,
+			      div_u64(w.elapsed, NSEC_PER_USEC));
+		return;
+	}
+
+	/* interrupts off */
+	if (slave_intf)
+		slave_line = slave_intf->ops.get_line_count(slave_intf);
+
+	if (!msm_dsi_retime_commit(msm_dsi))
+		ok = false;
+
+	/* the writes reach the hardware before the line counter is read */
+	wmb();
+	line_after = intf->ops.get_line_count(intf);
+
+	irqoff_ns = ktime_get_ns() - w.t0;
+	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, w.flags);
+
+	msm_dsi_retime_end(msm_dsi, true);
+	dpu_enc->retime_dsi_pending = false;
+
+	trace_dpu_enc_retime(DRMID(&dpu_enc->base), 1, vtotal, vtotal, w.line,
+			     slave_line, line_after, w.attempts, irqoff_ns,
+			     w.stopped, false);
+
+	if (!ok)
+		DPU_ERROR_ENC(dpu_enc, "DSI frame length %u: the register reads back wrong\n",
+			      vtotal);
+
+	if (!w.stopped && (line_after < w.line || line_after >= end))
+		DPU_ERROR_ENC(dpu_enc, "DSI frame length %u changed at lines %u..%u, too late\n",
+			      vtotal, w.line, line_after);
+}
+
+/**
+ * dpu_encoder_retime - change the frame length of a running video mode
+ *	display, without a modeset
+ * @drm_enc:	encoder, enabled
+ * @mode:	new mode, which differs in the vertical front porch alone from
+ *		the one the hardware runs, see dpu_encoder_check_retime()
+ *
+ * See dpu_encoder_retime_locked(). Call before the commit carrying @mode is
+ * kicked off, and dpu_encoder_retime_finish() after it has been flushed.
+ * Sleeps.
+ *
+ * Return: 0 if the new timing was written or already runs, an error if nothing
+ * was written.
+ */
+int dpu_encoder_retime(struct drm_encoder *drm_enc,
+		       const struct drm_display_mode *mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	int ret = -EINVAL;
+
+	mutex_lock(&dpu_enc->enc_lock);
+	if (dpu_enc->enabled)
+		ret = dpu_encoder_retime_locked(dpu_enc, mode);
+	mutex_unlock(&dpu_enc->enc_lock);
+
+	return ret;
+}
+
+/**
+ * dpu_encoder_retime_finish - complete a frame length change after the commit
+ *	that carried it has been flushed
+ * @drm_enc:	encoder
+ *
+ * See dpu_encoder_retime_finish_locked(). Does nothing if no change is
+ * pending. Sleeps.
+ */
+void dpu_encoder_retime_finish(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+
+	mutex_lock(&dpu_enc->enc_lock);
+	if (dpu_enc->enabled)
+		dpu_encoder_retime_finish_locked(dpu_enc);
+	mutex_unlock(&dpu_enc->enc_lock);
 }
 
 static void dpu_encoder_helper_reset_mixers(struct dpu_encoder_phys *phys_enc)
