@@ -179,6 +179,14 @@ enum dpu_enc_rc_states {
  * @idle_timeout:		idle timeout duration in milliseconds
  * @wide_bus_en:		wide bus is enabled on this interface
  * @dsc:			drm_dsc_config pointer, for DSC-enabled encoders
+ * @fw_adopted:			runs the pipeline the firmware left lit, taken
+ *				over at its first modeset, until disabled: its
+ *				timing engines and DSC encoders keep the
+ *				firmware's setup, see
+ *				dpu_encoder_fw_handoff_decide()
+ * @fw_adopt_retime:		the pipeline taken over still runs the
+ *				firmware's frame length, which atomic_enable
+ *				changes through dpu_encoder_retime_locked()
  */
 struct dpu_encoder_virt {
 	struct drm_encoder base;
@@ -227,6 +235,9 @@ struct dpu_encoder_virt {
 
 	/* DSC configuration */
 	struct drm_dsc_config *dsc;
+
+	bool fw_adopted;
+	bool fw_adopt_retime;
 };
 
 #define to_dpu_encoder_virt(x) container_of(x, struct dpu_encoder_virt, base)
@@ -313,6 +324,46 @@ bool dpu_encoder_is_dsc_enabled(const struct drm_encoder *drm_enc)
 	const struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
 
 	return dpu_enc->dsc ? true : false;
+}
+
+/**
+ * dpu_encoder_fw_adopted - whether the encoder runs the pipeline the firmware
+ *	left lit, taken over at its first modeset, see struct msm_handoff
+ * @drm_enc:    Pointer to previously created drm encoder structure
+ */
+bool dpu_encoder_fw_adopted(const struct drm_encoder *drm_enc)
+{
+	return to_dpu_encoder_virt(drm_enc)->fw_adopted;
+}
+
+/**
+ * dpu_encoder_fw_adopt_pending - whether the encoder took the pipeline the
+ *	firmware left lit over, and the hardware may not have taken the commit
+ *	that did so yet
+ * @drm_enc:    Pointer to previously created drm encoder structure
+ *
+ * Until the encoder is enabled and its master CTL has no flush pending, the
+ * pipeline may still scan out the firmware's setup.  Once the encoder is
+ * disabled, the pipeline is stopped.
+ */
+bool dpu_encoder_fw_adopt_pending(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct dpu_hw_ctl *ctl = NULL;
+	bool pending;
+
+	mutex_lock(&dpu_enc->enc_lock);
+
+	if (dpu_enc->cur_master)
+		ctl = dpu_enc->cur_master->hw_ctl;
+
+	pending = dpu_enc->fw_adopted &&
+		  (!dpu_enc->enabled || !ctl || !ctl->ops.get_flush_register ||
+		   ctl->ops.get_flush_register(ctl));
+
+	mutex_unlock(&dpu_enc->enc_lock);
+
+	return pending;
 }
 
 /**
@@ -573,6 +624,41 @@ int dpu_encoder_get_linecount(struct drm_encoder *drm_enc)
 	return linecount;
 }
 
+/*
+ * The split display setup dpu_encoder_helper_split_config() programs for
+ * @phys_enc on @interface in @cfg; false if it programs none.
+ */
+static bool dpu_encoder_get_split_cfg(struct dpu_encoder_phys *phys_enc,
+				      enum dpu_intf interface,
+				      struct split_pipe_cfg *cfg)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
+
+	memset(cfg, 0, sizeof(*cfg));
+
+	if (dpu_enc->disp_info.intf_type != INTF_DSI)
+		return false;
+
+	/**
+	 * disable split modes since encoder will be operating in as the only
+	 * encoder, either for the entire use case in the case of, for example,
+	 * single DSI, or for this frame in the case of left/right only partial
+	 * update.
+	 */
+	if (phys_enc->split_role == ENC_ROLE_SOLO)
+		return true;
+
+	cfg->en = true;
+	cfg->mode = phys_enc->intf_mode;
+	cfg->intf = interface;
+
+	if (cfg->en && phys_enc->ops.needs_single_flush &&
+	    phys_enc->ops.needs_single_flush(phys_enc))
+		cfg->split_flush_en = true;
+
+	return phys_enc->split_role == ENC_ROLE_MASTER;
+}
+
 /**
  * dpu_encoder_helper_split_config - split display configuration helper function
  *	This helper function may be used by physical encoders to configure
@@ -585,9 +671,8 @@ void dpu_encoder_helper_split_config(
 		enum dpu_intf interface)
 {
 	struct dpu_encoder_virt *dpu_enc;
-	struct split_pipe_cfg cfg = { 0 };
+	struct split_pipe_cfg cfg;
 	struct dpu_hw_mdp *hw_mdptop;
-	struct msm_display_info *disp_info;
 
 	if (!phys_enc->hw_mdptop || !phys_enc->parent) {
 		DPU_ERROR("invalid arg(s), encoder %d\n", phys_enc != NULL);
@@ -596,37 +681,15 @@ void dpu_encoder_helper_split_config(
 
 	dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
 	hw_mdptop = phys_enc->hw_mdptop;
-	disp_info = &dpu_enc->disp_info;
 
-	if (disp_info->intf_type != INTF_DSI)
+	if (!dpu_encoder_get_split_cfg(phys_enc, interface, &cfg))
 		return;
 
-	/**
-	 * disable split modes since encoder will be operating in as the only
-	 * encoder, either for the entire use case in the case of, for example,
-	 * single DSI, or for this frame in the case of left/right only partial
-	 * update.
-	 */
-	if (phys_enc->split_role == ENC_ROLE_SOLO) {
-		if (hw_mdptop->ops.setup_split_pipe)
-			hw_mdptop->ops.setup_split_pipe(hw_mdptop, &cfg);
-		return;
-	}
-
-	cfg.en = true;
-	cfg.mode = phys_enc->intf_mode;
-	cfg.intf = interface;
-
-	if (cfg.en && phys_enc->ops.needs_single_flush &&
-			phys_enc->ops.needs_single_flush(phys_enc))
-		cfg.split_flush_en = true;
-
-	if (phys_enc->split_role == ENC_ROLE_MASTER) {
+	if (phys_enc->split_role == ENC_ROLE_MASTER)
 		DPU_DEBUG_ENC(dpu_enc, "enable %d\n", cfg.en);
 
-		if (hw_mdptop->ops.setup_split_pipe)
-			hw_mdptop->ops.setup_split_pipe(hw_mdptop, &cfg);
-	}
+	if (hw_mdptop->ops.setup_split_pipe)
+		hw_mdptop->ops.setup_split_pipe(hw_mdptop, &cfg);
 }
 
 /**
@@ -1162,7 +1225,14 @@ void dpu_encoder_cleanup_wb_job(struct drm_encoder *drm_enc,
 	}
 }
 
-static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
+static bool dpu_encoder_fw_handoff_candidate(struct dpu_encoder_virt *dpu_enc);
+static int dpu_encoder_retime_locked(struct dpu_encoder_virt *dpu_enc,
+				     const struct drm_display_mode *mode);
+static void dpu_encoder_fw_handoff_decide(struct dpu_encoder_virt *dpu_enc,
+					  struct drm_crtc_state *crtc_state,
+					  int mode_set_ret);
+
+static int _dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 					     struct drm_crtc_state *crtc_state,
 					     struct drm_connector_state *conn_state)
 {
@@ -1181,17 +1251,6 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 	unsigned int cwb_mask = 0;
 	int i;
 
-	/*
-	 * Nothing may program the display core while the pipeline the
-	 * firmware left lit runs: stop it first, see struct msm_handoff.
-	 */
-	msm_handoff_end();
-
-	if (!drm_enc) {
-		DPU_ERROR("invalid encoder\n");
-		return;
-	}
-
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
 	DPU_DEBUG_ENC(dpu_enc, "\n");
 
@@ -1203,7 +1262,7 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 	global_state = dpu_kms_get_existing_global_state(dpu_kms);
 	if (IS_ERR_OR_NULL(global_state)) {
 		DPU_ERROR("Failed to get global state");
-		return;
+		return -EINVAL;
 	}
 
 	trace_dpu_enc_mode_set(DRMID(drm_enc));
@@ -1273,7 +1332,7 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 		if (!phys->hw_pp) {
 			DPU_ERROR_ENC(dpu_enc,
 				"no pp block assigned at idx: %d\n", i);
-			return;
+			return -EINVAL;
 		}
 
 		/* Use first (and only) CTL if active CTLs are supported */
@@ -1284,13 +1343,38 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 		if (!phys->hw_ctl) {
 			DPU_ERROR_ENC(dpu_enc,
 				"no ctl block assigned at idx: %d\n", i);
-			return;
+			return -EINVAL;
 		}
 
 		phys->cached_mode = crtc_state->adjusted_mode;
 		if (phys->ops.atomic_mode_set)
 			phys->ops.atomic_mode_set(phys, crtc_state, conn_state);
 	}
+
+	return 0;
+}
+
+static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
+					     struct drm_crtc_state *crtc_state,
+					     struct drm_connector_state *conn_state)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	bool may_adopt = dpu_encoder_fw_handoff_candidate(dpu_enc);
+	int ret;
+
+	/*
+	 * Nothing may program the display core while the pipeline the
+	 * firmware left lit runs: stop it first, see struct msm_handoff.  The
+	 * encoder that drives it may take it over instead, once it knows the
+	 * blocks it gets.
+	 */
+	if (!may_adopt)
+		msm_handoff_end();
+
+	ret = _dpu_encoder_virt_atomic_mode_set(drm_enc, crtc_state, conn_state);
+
+	if (may_adopt)
+		dpu_encoder_fw_handoff_decide(dpu_enc, crtc_state, ret);
 }
 
 static void _dpu_encoder_virt_enable_helper(struct drm_encoder *drm_enc)
@@ -1393,6 +1477,19 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 		goto out;
 	}
 
+	/*
+	 * A pipeline taken over from the firmware still runs the firmware's
+	 * frame length: change it for the frame that carries this commit.
+	 * The DSI hosts are on, and the votes of the commit are up.
+	 */
+	if (dpu_enc->fw_adopt_retime) {
+		ret = dpu_encoder_retime_locked(dpu_enc, cur_mode);
+		if (ret)
+			DPU_ERROR_ENC(dpu_enc, "taken over: frame length %d not set: %d\n",
+				      cur_mode->vtotal, ret);
+		dpu_enc->fw_adopt_retime = false;
+	}
+
 	_dpu_encoder_virt_enable_helper(drm_enc);
 
 	dpu_enc->enabled = true;
@@ -1426,6 +1523,9 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 	dpu_enc->enabled = false;
 	/* the DSI hosts get their whole timing when they are enabled again */
 	dpu_enc->retime_dsi_pending = false;
+	/* and the whole pipeline is set up anew */
+	dpu_enc->fw_adopted = false;
+	dpu_enc->fw_adopt_retime = false;
 
 	trace_dpu_enc_disable(DRMID(drm_enc));
 
@@ -2034,18 +2134,19 @@ static void dpu_encoder_dsc_pipe_cfg(struct dpu_hw_ctl *ctl,
 		ctl->ops.update_pending_flush_dsc(ctl, hw_dsc->idx);
 }
 
-static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
-				 struct drm_dsc_config *dsc)
+/*
+ * The DSC encoders of @dpu_enc with their pingpong blocks, and the common mode
+ * and initial lines to set them up with for @dsc
+ */
+static int dpu_encoder_get_dsc_setup(struct dpu_encoder_virt *dpu_enc,
+				     struct drm_dsc_config *dsc,
+				     struct dpu_hw_dsc **hw_dsc,
+				     struct dpu_hw_pingpong **hw_pp,
+				     u32 *common_mode, u32 *initial_lines)
 {
 	struct dpu_encoder_phys *enc_master = dpu_enc->cur_master;
-	struct dpu_hw_ctl *ctl = enc_master->hw_ctl;
-	struct dpu_hw_dsc *hw_dsc[MAX_CHANNELS_PER_ENC];
-	struct dpu_hw_pingpong *hw_pp[MAX_CHANNELS_PER_ENC];
 	int this_frame_slices;
 	int intf_ip_w, enc_ip_w;
-	int dsc_common_mode;
-	int pic_width;
-	u32 initial_lines;
 	int num_dsc = 0;
 	int i;
 
@@ -2059,25 +2160,263 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 		num_dsc++;
 	}
 
-	pic_width = dsc->pic_width;
+	if (!num_dsc)
+		return 0;
 
-	dsc_common_mode = 0;
+	*common_mode = 0;
 	if (num_dsc > 1)
-		dsc_common_mode |= DSC_MODE_SPLIT_PANEL;
+		*common_mode |= DSC_MODE_SPLIT_PANEL;
 	if (dpu_encoder_use_dsc_merge(enc_master->parent))
-		dsc_common_mode |= DSC_MODE_MULTIPLEX;
+		*common_mode |= DSC_MODE_MULTIPLEX;
 	if (enc_master->intf_mode == INTF_MODE_VIDEO)
-		dsc_common_mode |= DSC_MODE_VIDEO;
+		*common_mode |= DSC_MODE_VIDEO;
 
-	this_frame_slices = pic_width / dsc->slice_width;
+	this_frame_slices = dsc->pic_width / dsc->slice_width;
 	intf_ip_w = this_frame_slices * dsc->slice_width;
 
 	enc_ip_w = intf_ip_w / num_dsc;
-	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
+	*initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
+
+	return num_dsc;
+}
+
+static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
+				 struct drm_dsc_config *dsc)
+{
+	struct dpu_hw_ctl *ctl = dpu_enc->cur_master->hw_ctl;
+	struct dpu_hw_dsc *hw_dsc[MAX_CHANNELS_PER_ENC];
+	struct dpu_hw_pingpong *hw_pp[MAX_CHANNELS_PER_ENC];
+	u32 dsc_common_mode, initial_lines;
+	int num_dsc;
+	int i;
+
+	num_dsc = dpu_encoder_get_dsc_setup(dpu_enc, dsc, hw_dsc, hw_pp,
+					    &dsc_common_mode, &initial_lines);
 
 	for (i = 0; i < num_dsc; i++)
 		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],
 					 dsc, dsc_common_mode, initial_lines);
+}
+
+/*
+ * msm.fw_handoff=2: whether @dpu_enc drives the interfaces of the pipeline
+ * the firmware left lit, which is still kept.  Its first modeset then decides
+ * whether to take the pipeline over, see dpu_encoder_fw_handoff_decide().
+ * Read without the handoff lock, which the decision takes.
+ */
+static bool dpu_encoder_fw_handoff_candidate(struct dpu_encoder_virt *dpu_enc)
+{
+	struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
+	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
+	u32 handoff_mask = READ_ONCE(dpu_kms->handoff_intf_mask);
+	u32 intf_mask = 0;
+	unsigned int i;
+
+	if (!msm_handoff_may_adopt() || !handoff_mask ||
+	    !READ_ONCE(msm_handoff.active))
+		return false;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++)
+		if (dpu_enc->phys_encs[i]->hw_intf)
+			intf_mask |= BIT(dpu_enc->phys_encs[i]->hw_intf->idx - INTF_0);
+
+	return !(handoff_mask & ~intf_mask);
+}
+
+/*
+ * Whether the pipeline the firmware left lit runs @crtc_state's mode through
+ * the blocks assigned to @dpu_enc, but for the vertical front porch:
+ *
+ * - an active CRTC: an inactive one gets no enable and no flush;
+ * - a DSI video mode encoder, with enough lines for dpu_encoder_retime() to
+ *   change the frame length within the active area;
+ * - each DSI link runs the mode, see msm_dsi_handoff_check_adopt(), which also
+ *   computes the DSC parameters the rest needs; the master last, for its link
+ *   rates to be in @msg on success;
+ * - each interface runs the mode through the pingpong block, 3D merge block and
+ *   CTL assigned to it, see dpu_encoder_phys_ops.check_adopt, and the CTL
+ *   drives exactly the interfaces and 3D merge blocks of the encoder;
+ * - the MDP top runs the split flush dpu_encoder_helper_split_config() sets;
+ * - each DSC encoder runs the DSC setup, and feeds the pingpong block assigned
+ *   to it, as dpu_encoder_prep_dsc() would set them up.
+ *
+ * Return: 0 if so, else an error, and what differs in @msg.
+ */
+static int dpu_encoder_fw_handoff_check(struct dpu_encoder_virt *dpu_enc,
+					struct drm_crtc_state *crtc_state,
+					char *msg, size_t len)
+{
+	struct drm_encoder *drm_enc = &dpu_enc->base;
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	const struct drm_display_mode *mode = &crtc_state->adjusted_mode;
+	struct dpu_hw_dsc *hw_dsc[MAX_CHANNELS_PER_ENC];
+	struct dpu_hw_pingpong *hw_pp[MAX_CHANNELS_PER_ENC];
+	struct dpu_encoder_phys *master;
+	u32 intf_mask = 0, merge_3d_mask = 0;
+	u32 common_mode, initial_lines;
+	struct split_pipe_cfg split;
+	unsigned int i;
+	int num_dsc, ret;
+
+	if (!crtc_state->active) {
+		snprintf(msg, len, "the CRTC stays off");
+		return -EINVAL;
+	}
+
+	if (dpu_enc->disp_info.intf_type != INTF_DSI ||
+	    dpu_enc->disp_info.is_cmd_mode || !dpu_enc->cur_master ||
+	    drm_crtc_in_clone_mode(crtc_state)) {
+		snprintf(msg, len, "not a DSI video mode encoder");
+		return -EOPNOTSUPP;
+	}
+
+	if (mode->vdisplay < 4 * DPU_RETIME_MARGIN_LINES) {
+		snprintf(msg, len, "%u lines are too few to change the frame length in",
+			 mode->vdisplay);
+		return -EINVAL;
+	}
+
+	for (i = dpu_enc->disp_info.num_of_h_tiles; i-- > 0; ) {
+		unsigned int index = dpu_enc->disp_info.h_tile_instance[i];
+		struct msm_dsi *msm_dsi = NULL;
+
+		if (index < ARRAY_SIZE(priv->kms->dsi))
+			msm_dsi = priv->kms->dsi[index];
+		if (!msm_dsi) {
+			snprintf(msg, len, "no DSI%u", index);
+			return -ENODEV;
+		}
+
+		ret = msm_dsi_handoff_check_adopt(msm_dsi, mode, msg, len);
+		if (ret)
+			return ret;
+	}
+
+	/* as atomic_enable sets it, for the interface timing */
+	dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
+
+	/* what the CTL drives once each interface is set up */
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (phys->hw_intf)
+			intf_mask |= BIT(phys->hw_intf->idx - INTF_0);
+		if (phys->hw_pp && phys->hw_pp->merge_3d &&
+		    dpu_encoder_helper_get_3d_blend_mode(phys))
+			merge_3d_mask |= BIT(phys->hw_pp->merge_3d->idx - MERGE_3D_0);
+	}
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (!phys->ops.check_adopt) {
+			snprintf(msg, len, "the interfaces cannot be taken over");
+			return -EOPNOTSUPP;
+		}
+
+		ret = phys->ops.check_adopt(phys, mode, intf_mask, merge_3d_mask,
+					    msg, len);
+		if (ret)
+			return ret;
+	}
+
+	master = dpu_enc->cur_master;
+	if (master->hw_intf &&
+	    dpu_encoder_get_split_cfg(master, master->hw_intf->idx, &split)) {
+		if (!master->hw_mdptop || !master->hw_mdptop->ops.check_split_pipe) {
+			snprintf(msg, len, "the MDP top cannot be taken over");
+			return -EOPNOTSUPP;
+		}
+
+		ret = master->hw_mdptop->ops.check_split_pipe(master->hw_mdptop,
+							      &split, msg, len);
+		if (ret)
+			return ret;
+	}
+
+	if (!dpu_enc->dsc)
+		return 0;
+
+	num_dsc = dpu_encoder_get_dsc_setup(dpu_enc, dpu_enc->dsc, hw_dsc, hw_pp,
+					    &common_mode, &initial_lines);
+	if (!num_dsc) {
+		snprintf(msg, len, "no DSC encoder");
+		return -ENODEV;
+	}
+
+	for (i = 0; i < num_dsc; i++) {
+		if (!hw_dsc[i]->ops.dsc_check_config) {
+			snprintf(msg, len, "DSC_%d cannot be taken over",
+				 hw_dsc[i]->idx - DSC_0);
+			return -EOPNOTSUPP;
+		}
+
+		ret = hw_dsc[i]->ops.dsc_check_config(hw_dsc[i], dpu_enc->dsc,
+						      common_mode, initial_lines,
+						      hw_pp[i]->idx, msg, len);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * msm.fw_handoff=2: the first modeset of the encoder that drives the pipeline
+ * the firmware left lit takes the pipeline over as it runs, if it runs the mode
+ * asked for through the blocks assigned to the encoder, but for the vertical
+ * front porch (dpu_encoder_fw_handoff_check()).  The encoder, the DSI links and
+ * the panel then set up their state through the usual enable path, but leave
+ * out every step that would stop or reset the running hardware or change its
+ * timing (see msm_dsi_handoff_adopt()); what that path still writes matches
+ * the hardware, but for the split display registers of the MDP top and the
+ * pingpong dither, which are written without being compared.  The DSC
+ * encoders keep their setup until the encoder is disabled, and atomic_enable
+ * changes the frame length through
+ * dpu_encoder_retime_locked().  Otherwise, or if the encoder did not get its blocks
+ * (@mode_set_ret), the handoff ends here as with msm.fw_handoff=1: the
+ * pipeline stops, the display core is reset, and the enable path starts
+ * everything from scratch.  Either way the commit goes on.
+ */
+static void dpu_encoder_fw_handoff_decide(struct dpu_encoder_virt *dpu_enc,
+					  struct drm_crtc_state *crtc_state,
+					  int mode_set_ret)
+{
+	struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
+	char msg[160] = "";
+	unsigned int i;
+	int ret;
+
+	msm_handoff_lock();
+
+	/* ended meanwhile: the enable path starts from scratch */
+	if (!msm_handoff_active_locked())
+		goto unlock;
+
+	ret = mode_set_ret;
+	if (ret)
+		snprintf(msg, sizeof(msg), "the encoder got no blocks: %d", ret);
+	else
+		ret = dpu_encoder_fw_handoff_check(dpu_enc, crtc_state, msg,
+						   sizeof(msg));
+	if (ret) {
+		DRM_INFO("not taking over the display the firmware left lit: %s\n",
+			 msg);
+		msm_handoff_end_locked();
+		goto unlock;
+	}
+
+	for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++)
+		msm_dsi_handoff_adopt(priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[i]]);
+
+	dpu_enc->fw_adopted = true;
+	dpu_enc->fw_adopt_retime = true;
+	msm_handoff_adopt(drm_crtc_mask(crtc_state->crtc));
+
+	DRM_INFO("taking over the display the firmware left lit: %s\n", msg);
+
+unlock:
+	msm_handoff_unlock();
 }
 
 /**
@@ -2119,7 +2458,12 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 		}
 	}
 
-	if (dpu_enc->dsc)
+	/*
+	 * A pipeline taken over from the firmware keeps the DSC setup the
+	 * panel decodes with until it is disabled: the panel gets no picture
+	 * parameter set.
+	 */
+	if (dpu_enc->dsc && !dpu_enc->fw_adopted)
 		dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);
 }
 
@@ -2353,6 +2697,22 @@ static bool dpu_encoder_retime_wait(struct dpu_encoder_virt *dpu_enc,
 	}
 }
 
+/* Whether the interfaces run the frame length and fetch start already */
+static bool dpu_encoder_retime_same(struct dpu_encoder_virt *dpu_enc,
+				    const struct dpu_hw_intf_vtotal *old_regs,
+				    const struct dpu_hw_intf_vtotal *new_regs)
+{
+	unsigned int i;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++)
+		if (old_regs[i].vsync_period != new_regs[i].vsync_period ||
+		    (new_regs[i].fetch.enable &&
+		     old_regs[i].fetch.fetch_start != new_regs[i].fetch.fetch_start))
+			return false;
+
+	return true;
+}
+
 /*
  * dpu_encoder_retime_locked - change the frame length of a running video mode
  *	display, without a modeset
@@ -2400,11 +2760,20 @@ static int dpu_encoder_retime_locked(struct dpu_encoder_virt *dpu_enc,
 	if (!master || !msm_dsi || !mode->clock || !mode->htotal)
 		return -EINVAL;
 
-	if (master->cached_mode.vtotal == mode->vtotal)
-		return 0;
+	/*
+	 * A pipeline taken over from the firmware runs the firmware's frame
+	 * length, not the mode cached at mode_set, which is @mode already: the
+	 * takeover checked the change against the hardware instead, see
+	 * dpu_encoder_fw_handoff_check().
+	 */
+	if (!dpu_enc->fw_adopt_retime) {
+		if (master->cached_mode.vtotal == mode->vtotal)
+			return 0;
 
-	if (!dpu_encoder_check_retime(&dpu_enc->base, &master->cached_mode, mode))
-		return -EINVAL;
+		if (!dpu_encoder_check_retime(&dpu_enc->base,
+					      &master->cached_mode, mode))
+			return -EINVAL;
+	}
 
 	/* everything that may sleep or fail goes first */
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
@@ -2429,6 +2798,11 @@ static int dpu_encoder_retime_locked(struct dpu_encoder_virt *dpu_enc,
 	old_vtotal = old_regs[m].vsync_period / old_regs[m].hsync_period;
 	new_vtotal = new_regs[m].vsync_period / new_regs[m].hsync_period;
 	longer = new_vtotal > old_vtotal;
+
+	/* a pipeline taken over may run the frame length of @mode already */
+	if (dpu_enc->fw_adopt_retime &&
+	    dpu_encoder_retime_same(dpu_enc, old_regs, new_regs))
+		return 0;
 
 	ret = msm_dsi_retime_begin(msm_dsi, mode);
 	if (ret) {
