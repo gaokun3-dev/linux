@@ -33,9 +33,43 @@ static void dpu_hw_merge_3d_setup_3d_mode(struct dpu_hw_merge_3d *merge_3d,
 	}
 }
 
+/*
+ * Whether the block runs as setup_3d_mode leaves it for @mode_3d: off, or the
+ * blend mode, the mux being left as it is then.
+ */
+static int dpu_hw_merge_3d_check_3d_mode(struct dpu_hw_merge_3d *merge_3d,
+					 enum dpu_3d_blend_mode mode_3d,
+					 char *msg, size_t len)
+{
+	struct dpu_hw_blk_reg_map *c = &merge_3d->hw;
+	u32 mode = DPU_REG_READ(c, MERGE_3D_MODE);
+	u32 mux = DPU_REG_READ(c, MERGE_3D_MUX);
+	int idx = merge_3d->idx - MERGE_3D_0;
+	u32 want;
+
+	if (mode_3d == BLEND_3D_NONE) {
+		if (mode || mux) {
+			snprintf(msg, len, "MERGE_3D_%d runs mode %#x, mux %#x",
+				 idx, mode, mux);
+			return -EINVAL;
+		}
+		return 0;
+	}
+
+	want = BIT(0) | ((mode_3d - 1) << 1);
+	if (mode != want) {
+		snprintf(msg, len, "MERGE_3D_%d runs mode %#x, not %#x", idx,
+			 mode, want);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 static void _setup_merge_3d_ops(struct dpu_hw_merge_3d *c)
 {
 	c->ops.setup_3d_mode = dpu_hw_merge_3d_setup_3d_mode;
+	c->ops.check_3d_mode = dpu_hw_merge_3d_check_3d_mode;
 };
 
 /**

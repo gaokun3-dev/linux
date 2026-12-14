@@ -114,6 +114,13 @@ struct msm_kms_funcs {
 	void (*handoff_end)(struct msm_kms *kms);
 
 	/*
+	 * Drop what was held for the pipeline the firmware left running once
+	 * the hardware took the commit that took it over, see
+	 * msm_handoff_adopt(), and return true; else keep it and return false.
+	 */
+	bool (*handoff_release)(struct msm_kms *kms);
+
+	/*
 	 * Format handling:
 	 */
 
