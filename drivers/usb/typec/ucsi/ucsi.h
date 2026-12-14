@@ -492,6 +492,9 @@ struct ucsi {
 #define UCSI_ROLE_SWITCH_INTERVAL	(HZ / UCSI_ROLE_SWITCH_RETRY_PER_HZ)
 #define UCSI_ROLE_SWITCH_WAIT_COUNT	(10 * UCSI_ROLE_SWITCH_RETRY_PER_HZ)
 #define UCSI_PPM_READY_WAIT_COUNT	(1 * UCSI_ROLE_SWITCH_RETRY_PER_HZ)
+	int init_retries;
+#define UCSI_INIT_RETRIES		5
+#define UCSI_INIT_RETRY_DELAY		HZ
 
 	/* PPM Communication lock */
 	struct mutex ppm_lock;
@@ -512,6 +515,9 @@ struct ucsi {
 
 /* USB4 connection can imply that USB communcation is supported */
 #define UCSI_USB4_IMPLIES_USB	BIT(2)
+
+/* The PPM may leave a command uncompleted: retry ucsi_init() after a timeout */
+#define UCSI_RETRY_INIT_ON_TIMEOUT	BIT(3)
 };
 
 #define UCSI_MAX_DATA_LENGTH(u) (((u)->version < UCSI_VERSION_2_0) ? 0x10 : 0xff)
