@@ -23,6 +23,7 @@ struct msm_dsi_phy_ops {
 	bool (*set_continuous_clock)(struct msm_dsi_phy *phy, bool enable);
 	int (*parse_dt_properties)(struct msm_dsi_phy *phy);
 	void (*handoff_end)(struct msm_dsi_phy *phy);
+	void (*handoff_adopt)(struct msm_dsi_phy *phy);
 };
 
 struct msm_dsi_phy_cfg {
@@ -132,6 +133,11 @@ struct msm_dsi_phy {
 	 */
 	bool handoff;
 	bool handoff_held;	/* supplies and runtime PM held for it */
+	/*
+	 * The next enable takes the PHY over as it runs, see
+	 * msm_dsi_phy_set_adopt(); ops.enable only computes the timing then.
+	 */
+	bool adopt;
 };
 
 /*
