@@ -606,6 +606,46 @@ TRACE_EVENT(dpu_enc_phys_vid_post_kickoff,
 	TP_printk("id=%u, intf_idx=%d", __entry->drm_id, __entry->intf_idx)
 );
 
+TRACE_EVENT(dpu_enc_retime,
+	TP_PROTO(u32 drm_id, u32 stage, u32 old_vtotal, u32 new_vtotal,
+		 u32 line, u32 slave_line, u32 line_after, u32 attempts,
+		 u64 irqoff_ns, bool stopped, bool skipped),
+	TP_ARGS(drm_id, stage, old_vtotal, new_vtotal, line, slave_line,
+		line_after, attempts, irqoff_ns, stopped, skipped),
+	TP_STRUCT__entry(
+		__field(u32, drm_id)
+		__field(u32, stage)
+		__field(u32, old_vtotal)
+		__field(u32, new_vtotal)
+		__field(u32, line)
+		__field(u32, slave_line)
+		__field(u32, line_after)
+		__field(u32, attempts)
+		__field(u64, irqoff_ns)
+		__field(bool, stopped)
+		__field(bool, skipped)
+	),
+	TP_fast_assign(
+		__entry->drm_id = drm_id;
+		__entry->stage = stage;
+		__entry->old_vtotal = old_vtotal;
+		__entry->new_vtotal = new_vtotal;
+		__entry->line = line;
+		__entry->slave_line = slave_line;
+		__entry->line_after = line_after;
+		__entry->attempts = attempts;
+		__entry->irqoff_ns = irqoff_ns;
+		__entry->stopped = stopped;
+		__entry->skipped = skipped;
+	),
+	TP_printk("id=%u stage=%u vtotal=%u->%u line=%u slave_line=%u line_after=%u attempts=%u irqoff_ns=%llu stopped=%d skipped=%d",
+		  __entry->drm_id, __entry->stage, __entry->old_vtotal,
+		  __entry->new_vtotal,
+		  __entry->line, __entry->slave_line, __entry->line_after,
+		  __entry->attempts, __entry->irqoff_ns, __entry->stopped,
+		  __entry->skipped)
+);
+
 TRACE_EVENT(dpu_enc_phys_vid_irq_enable,
 	TP_PROTO(uint32_t drm_id, enum dpu_intf intf_idx,
 		 int refcnt),
