@@ -163,6 +163,48 @@ void msm_dsi_handoff_release(struct msm_dsi *msm_dsi)
 	msm_dsi_phy_handoff_end(msm_dsi->phy);
 }
 
+/**
+ * msm_dsi_handoff_check_adopt() - whether the link the firmware left on runs
+ *	a mode, so that it can be taken over as it runs
+ * @msm_dsi: DSI, one of two for bonded DSI
+ * @mode: adjusted mode
+ * @msg: buffer for what differs, or on success for the link clock rates
+ * @len: size of @msg
+ *
+ * See msm_dsi_host_check_adopt().  Also computes the DSC parameters for @mode.
+ *
+ * Return: 0 if the link can be taken over, an error otherwise.
+ */
+int msm_dsi_handoff_check_adopt(struct msm_dsi *msm_dsi,
+				const struct drm_display_mode *mode,
+				char *msg, size_t len)
+{
+	if (!msm_dsi_phy_can_adopt(msm_dsi->phy)) {
+		snprintf(msg, len, "DSI%d PHY is not held", msm_dsi->id);
+		return -ENODEV;
+	}
+
+	return msm_dsi_host_check_adopt(msm_dsi->host, mode,
+					msm_dsi_is_bonded_dsi(msm_dsi), msg, len);
+}
+
+/**
+ * msm_dsi_handoff_adopt() - take the link the firmware left on over as it
+ *	runs, at the next enable
+ * @msm_dsi: DSI, whose link msm_dsi_handoff_check_adopt() accepted
+ *
+ * The next enable leaves out every step that would stop, reset or reprogram
+ * the PHY, its PLL and the host, and takes over the supplies, runtime PM, link
+ * clocks and PLL bias held for the link, see msm_dsi_host_set_adopt() and
+ * msm_dsi_phy_set_adopt().  The vertical total is then for the DPU to change,
+ * through msm_dsi_retime_begin().
+ */
+void msm_dsi_handoff_adopt(struct msm_dsi *msm_dsi)
+{
+	msm_dsi_phy_set_adopt(msm_dsi->phy);
+	msm_dsi_host_set_adopt(msm_dsi->host);
+}
+
 static void dsi_unbind(struct device *dev, struct device *master,
 		void *data)
 {

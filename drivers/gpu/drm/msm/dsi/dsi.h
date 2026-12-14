@@ -78,6 +78,10 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 int msm_dsi_host_power_off(struct mipi_dsi_host *host);
 void msm_dsi_host_handoff_hold(struct mipi_dsi_host *host);
 void msm_dsi_host_handoff_release(struct mipi_dsi_host *host);
+int msm_dsi_host_check_adopt(struct mipi_dsi_host *host,
+			     const struct drm_display_mode *mode,
+			     bool is_bonded_dsi, char *msg, size_t len);
+void msm_dsi_host_set_adopt(struct mipi_dsi_host *host);
 int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 				  const struct drm_display_mode *mode);
 int msm_dsi_host_check_retime(struct mipi_dsi_host *host,
@@ -156,6 +160,9 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 void msm_dsi_phy_disable(struct msm_dsi_phy *phy);
 bool msm_dsi_phy_in_handoff(struct msm_dsi_phy *phy);
 void msm_dsi_phy_handoff_end(struct msm_dsi_phy *phy);
+void msm_dsi_phy_set_adopt(struct msm_dsi_phy *phy);
+bool msm_dsi_phy_adopting(struct msm_dsi_phy *phy);
+bool msm_dsi_phy_can_adopt(struct msm_dsi_phy *phy);
 void msm_dsi_phy_set_usecase(struct msm_dsi_phy *phy,
 			     enum msm_dsi_phy_usecase uc);
 void msm_dsi_phy_pll_save_state(struct msm_dsi_phy *phy);

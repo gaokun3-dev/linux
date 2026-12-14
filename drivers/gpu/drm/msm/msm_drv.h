@@ -351,6 +351,10 @@ struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi);
 const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi);
 void msm_dsi_handoff_hold(struct msm_dsi *msm_dsi);
 void msm_dsi_handoff_release(struct msm_dsi *msm_dsi);
+int msm_dsi_handoff_check_adopt(struct msm_dsi *msm_dsi,
+				const struct drm_display_mode *mode,
+				char *msg, size_t len);
+void msm_dsi_handoff_adopt(struct msm_dsi *msm_dsi);
 int msm_dsi_check_retime(struct msm_dsi *msm_dsi,
 			 const struct drm_display_mode *old_mode,
 			 const struct drm_display_mode *new_mode);
@@ -401,6 +405,17 @@ static inline void msm_dsi_handoff_hold(struct msm_dsi *msm_dsi)
 }
 
 static inline void msm_dsi_handoff_release(struct msm_dsi *msm_dsi)
+{
+}
+
+static inline int msm_dsi_handoff_check_adopt(struct msm_dsi *msm_dsi,
+					      const struct drm_display_mode *mode,
+					      char *msg, size_t len)
+{
+	return -ENODEV;
+}
+
+static inline void msm_dsi_handoff_adopt(struct msm_dsi *msm_dsi)
 {
 }
 
