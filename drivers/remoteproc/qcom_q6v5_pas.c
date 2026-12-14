@@ -13,8 +13,10 @@
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/property.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
@@ -41,6 +43,18 @@
 #define QCOM_PAS_DECRYPT_SHUTDOWN_DELAY_MS	100
 
 #define MAX_ASSIGN_COUNT 3
+
+/*
+ * On EL2 platforms with qcom,broken-reset, remoteprocs are started in UEFI
+ * (e.g. by qebspil) and Linux can only attach to them. After a cold boot, the
+ * inbound SMP2P entry may not yet be mapped (-ENODEV) or the remoteproc may
+ * still be finishing initialization before asserting ready. Wait up to this
+ * budget inside attach() before failing.
+ */
+static unsigned int attach_wait_ms = 5000;
+module_param(attach_wait_ms, uint, 0644);
+MODULE_PARM_DESC(attach_wait_ms,
+		 "Max time to wait for a qcom,broken-reset remoteproc to become ready (ms)");
 
 /**
  * struct tmd_name - TMD device name to cooling-device index mapping
@@ -550,42 +564,85 @@ static unsigned long qcom_pas_panic(struct rproc *rproc)
 static int qcom_pas_attach(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
-	bool ready_state;
-	bool crash_state;
-	bool stop_state;
+	bool no_reset = !rproc->ops->start;
+	unsigned long start = jiffies;
+	unsigned long deadline = start + msecs_to_jiffies(attach_wait_ms);
+	bool ready_state = false;
+	bool crash_state = false;
+	bool stop_state = false;
 	int ret;
 
 	pas->q6v5.handover_issued = true;
-
 	pas->q6v5.running = true;
-	ret = irq_get_irqchip_state(pas->q6v5.fatal_irq,
-				    IRQCHIP_STATE_LINE_LEVEL, &crash_state);
-	if (ret)
-		goto disable_running;
 
-	if (crash_state) {
-		dev_err(pas->dev, "Subsystem has crashed before driver probe\n");
-		rproc_report_crash(rproc, RPROC_FATAL_ERROR);
-		ret = -EINVAL;
-		goto disable_running;
-	}
+	for (;;) {
+		ret = irq_get_irqchip_state(pas->q6v5.fatal_irq,
+					    IRQCHIP_STATE_LINE_LEVEL, &crash_state);
+		if (ret == -ENODEV && no_reset && time_before(jiffies, deadline)) {
+			msleep(10);
+			continue;
+		}
+		if (ret)
+			goto disable_running;
 
-	ret = irq_get_irqchip_state(pas->q6v5.stop_irq,
-				    IRQCHIP_STATE_LINE_LEVEL, &stop_state);
-	if (ret)
-		goto disable_running;
+		if (crash_state) {
+			dev_err(pas->dev, "Subsystem has crashed before driver probe\n");
+			rproc_report_crash(rproc, RPROC_FATAL_ERROR);
+			ret = -EINVAL;
+			goto disable_running;
+		}
 
-	if (stop_state || qcom_sysmon_shutdown_irq_state(pas->sysmon)) {
-		dev_info(pas->dev, "Subsystem found stop state set. Falling back to start.\n");
-		goto unroll_attach;
-	}
+		ret = irq_get_irqchip_state(pas->q6v5.stop_irq,
+					    IRQCHIP_STATE_LINE_LEVEL, &stop_state);
+		if (ret == -ENODEV && no_reset && time_before(jiffies, deadline)) {
+			msleep(10);
+			continue;
+		}
+		if (ret)
+			goto disable_running;
 
-	ret = irq_get_irqchip_state(pas->q6v5.ready_irq,
-				    IRQCHIP_STATE_LINE_LEVEL, &ready_state);
-	if (ret)
-		goto disable_running;
+		if (stop_state || qcom_sysmon_shutdown_irq_state(pas->sysmon)) {
+			if (no_reset) {
+				dev_err(pas->dev,
+					"Subsystem found stop state set on no-reset device\n");
+				ret = -ENODEV;
+				goto disable_running;
+			}
+			dev_info(pas->dev,
+				 "Subsystem found stop state set. Falling back to start.\n");
+			goto unroll_attach;
+		}
 
-	if (unlikely(!ready_state)) {
+		ret = irq_get_irqchip_state(pas->q6v5.ready_irq,
+					    IRQCHIP_STATE_LINE_LEVEL, &ready_state);
+		if (ret == -ENODEV && no_reset && time_before(jiffies, deadline)) {
+			msleep(10);
+			continue;
+		}
+		if (ret)
+			goto disable_running;
+
+		if (ready_state) {
+			if (no_reset && jiffies != start)
+				dev_info(pas->dev,
+					 "Firmware-started remoteproc ready after %u ms\n",
+					 jiffies_to_msecs(jiffies - start));
+			return 0;
+		}
+
+		if (no_reset && time_before(jiffies, deadline)) {
+			msleep(20);
+			continue;
+		}
+
+		if (no_reset) {
+			dev_err(pas->dev,
+				"Timed out waiting %u ms for firmware-started remoteproc ready state\n",
+				attach_wait_ms);
+			ret = -ETIMEDOUT;
+			goto disable_running;
+		}
+
 		/*
 		 * The bootloader may not support early boot, mark the state as
 		 * RPROC_OFFLINE so that the PAS driver can load the firmware and
@@ -594,8 +651,6 @@ static int qcom_pas_attach(struct rproc *rproc)
 		dev_err(pas->dev, "Failed to get subsystem ready interrupt\n");
 		goto unroll_attach;
 	}
-
-	return 0;
 
 unroll_attach:
 	pas->rproc->state = RPROC_OFFLINE;
@@ -641,6 +696,14 @@ static const struct rproc_ops qcom_pas_minidump_ops = {
 	.panic = qcom_pas_panic,
 	.coredump = qcom_pas_minidump,
 	.attach = qcom_pas_attach,
+};
+
+static const struct rproc_ops qcom_pas_ops_no_reset = {
+	.attach = qcom_pas_attach,
+	.da_to_va = qcom_pas_da_to_va,
+	.stop = qcom_pas_stop,
+	.panic = qcom_pas_panic,
+	.coredump = qcom_pas_coredump,
 };
 
 static int qcom_pas_init_clock(struct qcom_pas *pas)
@@ -911,6 +974,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	struct device_node *node;
 	const char *fw_name, *dtb_fw_name = NULL;
 	const struct rproc_ops *ops = &qcom_pas_ops;
+	bool broken_reset;
 	int ret;
 
 	desc = of_device_get_match_data(&pdev->dev);
@@ -934,7 +998,10 @@ static int qcom_pas_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	if (desc->minidump_id)
+	broken_reset = device_property_read_bool(&pdev->dev, "qcom,broken-reset");
+	if (broken_reset)
+		ops = &qcom_pas_ops_no_reset;
+	else if (desc->minidump_id)
 		ops = &qcom_pas_minidump_ops;
 
 	rproc = devm_rproc_alloc(&pdev->dev, desc->sysmon_name, ops, fw_name, sizeof(*pas));
@@ -946,6 +1013,11 @@ static int qcom_pas_probe(struct platform_device *pdev)
 
 	rproc->has_iommu = of_property_present(pdev->dev.of_node, "iommus");
 	rproc->auto_boot = desc->auto_boot;
+	if (broken_reset) {
+		rproc->recovery_disabled = true;
+		/* a manual recovery must not stop a remote it cannot start */
+		rproc_set_feature(rproc, RPROC_FEAT_ATTACH_ON_RECOVERY);
+	}
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
 
 	pas = rproc->priv;
@@ -1023,7 +1095,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (pas->dtb_pas_id)
 		pas->dtb_pas_ctx->use_tzmem = desc->needs_tzmem || rproc->has_iommu;
 
-	if (desc->early_boot)
+	if (desc->early_boot || broken_reset)
 		pas->rproc->state = RPROC_DETACHED;
 
 	ret = qcom_pas_setup_tmd(pas, desc);
