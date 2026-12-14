@@ -21,6 +21,7 @@
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/kstrtox.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -32,6 +33,8 @@
 #include <linux/remoteproc.h>
 #include <linux/sizes.h>
 #include <linux/types.h>
+
+#include <asm/cacheflush.h>
 
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 
@@ -2437,6 +2440,34 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
 }
 EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
 
+/*
+ * APP_START hands TZ the image as a bare physical address, and the caller has
+ * written it through the non-cacheable mapping of a tzmem pool. The pool's
+ * pages can still have lines in the cache through their cacheable linear-map
+ * alias, from before they became coherent memory: on arm64,
+ * arch_dma_prep_coherent() cleans that alias without invalidating it, so with
+ * init_on_alloc the zeroes written while allocating stay cached. TZ reads the
+ * image in a way that sees those lines: under init_on_alloc=1, every load
+ * fails with -EINVAL unless they are gone. Clean and invalidate the alias once
+ * the image is in memory. Commands that pass their buffers as buffer
+ * arguments, such as APP_SEND, have not shown this.
+ */
+static void qcom_scm_qseecom_flush_alias(phys_addr_t phys, size_t len)
+{
+#ifdef CONFIG_ARM64
+	unsigned long start;
+
+	/* Memory outside the linear map (no-map) has no alias to flush. */
+	if (!pfn_valid(PHYS_PFN(phys)))
+		return;
+
+	start = (unsigned long)phys_to_virt(phys);
+	/* Complete the caller's non-cacheable writes before the maintenance. */
+	wmb();
+	dcache_clean_inval_poc(start, start + len);
+#endif
+}
+
 /**
  * qcom_scm_qseecom_app_load() - Load a QSEE app from an assembled image.
  * @img:      Image buffer (must be TZ memory).
@@ -2489,6 +2520,7 @@ int qcom_scm_qseecom_app_load(void *img, size_t mdt_len, size_t img_len,
 	if (!img_phys)
 		return -EINVAL;
 
+	qcom_scm_qseecom_flush_alias(img_phys, img_len);
 	desc.args[2] = img_phys;
 
 	status = qcom_scm_qseecom_call(&desc, &res);
