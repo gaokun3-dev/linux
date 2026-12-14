@@ -483,6 +483,25 @@ static void dpu_hw_ctl_clear_all_blendstages(struct dpu_hw_ctl *ctx)
 	DPU_REG_WRITE(c, CTL_FETCH_PIPE_ACTIVE, 0);
 }
 
+/* What setup_intf_cfg_v1 writes to CTL_TOP for @cfg */
+static u32 dpu_hw_ctl_mode_sel(struct dpu_hw_ctl *ctx,
+			       const struct dpu_hw_intf_cfg *cfg)
+{
+	u32 mode_sel = 0;
+
+	/* CTL_TOP[31:28] carries group_id to collate CTL paths
+	 * per VM. Explicitly disable it until VM support is
+	 * added in SW. Power on reset value is not disable.
+	 */
+	if (ctx->mdss_ver->core_major_ver >= 7)
+		mode_sel = CTL_DEFAULT_GROUP_ID  << 28;
+
+	if (cfg->intf_mode_sel == DPU_CTL_MODE_SEL_CMD)
+		mode_sel |= BIT(17);
+
+	return mode_sel;
+}
+
 struct ctl_blend_config {
 	int idx, shift, ext_shift;
 };
@@ -579,18 +598,8 @@ static void dpu_hw_ctl_intf_cfg_v1(struct dpu_hw_ctl *ctx,
 	u32 dsc_active = 0;
 	u32 wb_active = 0;
 	u32 cwb_active = 0;
-	u32 mode_sel = 0;
+	u32 mode_sel = dpu_hw_ctl_mode_sel(ctx, cfg);
 	u32 merge_3d_active = 0;
-
-	/* CTL_TOP[31:28] carries group_id to collate CTL paths
-	 * per VM. Explicitly disable it until VM support is
-	 * added in SW. Power on reset value is not disable.
-	 */
-	if (ctx->mdss_ver->core_major_ver >= 7)
-		mode_sel = CTL_DEFAULT_GROUP_ID  << 28;
-
-	if (cfg->intf_mode_sel == DPU_CTL_MODE_SEL_CMD)
-		mode_sel |= BIT(17);
 
 	intf_active = DPU_REG_READ(c, CTL_INTF_ACTIVE);
 	wb_active = DPU_REG_READ(c, CTL_WB_ACTIVE);
@@ -625,6 +634,60 @@ static void dpu_hw_ctl_intf_cfg_v1(struct dpu_hw_ctl *ctx,
 
 	if (cfg->cdm)
 		DPU_REG_WRITE(c, CTL_CDM_ACTIVE, cfg->cdm);
+}
+
+/*
+ * Whether the CTL runs as setup_intf_cfg_v1 leaves a CTL that drives nothing
+ * else once called for each interface in @intf_mask, @cfg being that of one of
+ * them: the mode, exactly the interfaces, DSC encoders and 3D merge blocks
+ * Linux sets, and the master interface.
+ */
+static int dpu_hw_ctl_check_intf_cfg_v1(struct dpu_hw_ctl *ctx,
+					const struct dpu_hw_intf_cfg *cfg,
+					u32 intf_mask, u32 merge_3d_mask,
+					char *msg, size_t len)
+{
+	struct dpu_hw_blk_reg_map *c = &ctx->hw;
+	u32 top = DPU_REG_READ(c, CTL_TOP);
+	u32 intf_active = DPU_REG_READ(c, CTL_INTF_ACTIVE);
+	u32 dsc_active = DPU_REG_READ(c, CTL_DSC_ACTIVE);
+	u32 merge_3d_active = DPU_REG_READ(c, CTL_MERGE_3D_ACTIVE);
+	u32 mode_sel = dpu_hw_ctl_mode_sel(ctx, cfg);
+	int ctl = ctx->idx - CTL_0;
+
+	if (top != mode_sel) {
+		snprintf(msg, len, "CTL_%d top is %#x, not %#x", ctl, top,
+			 mode_sel);
+		return -EINVAL;
+	}
+
+	if (intf_active != intf_mask) {
+		snprintf(msg, len, "CTL_%d drives INTF mask %#x, not %#x",
+			 ctl, intf_active, intf_mask);
+		return -EINVAL;
+	}
+
+	if (dsc_active != cfg->dsc) {
+		snprintf(msg, len, "CTL_%d drives DSC mask %#x, not %#x",
+			 ctl, dsc_active, cfg->dsc);
+		return -EINVAL;
+	}
+
+	if (merge_3d_active != merge_3d_mask) {
+		snprintf(msg, len, "CTL_%d drives 3D merge mask %#x, not %#x",
+			 ctl, merge_3d_active, merge_3d_mask);
+		return -EINVAL;
+	}
+
+	if (cfg->intf_master &&
+	    DPU_REG_READ(c, CTL_INTF_MASTER) != BIT(cfg->intf_master - INTF_0)) {
+		snprintf(msg, len, "CTL_%d master is INTF mask %#x, not INTF_%d",
+			 ctl, DPU_REG_READ(c, CTL_INTF_MASTER),
+			 cfg->intf_master - INTF_0);
+		return -EINVAL;
+	}
+
+	return 0;
 }
 
 static void dpu_hw_ctl_intf_cfg(struct dpu_hw_ctl *ctx,
@@ -821,6 +884,7 @@ struct dpu_hw_ctl *dpu_hw_ctl_init(struct drm_device *dev,
 	if (mdss_ver->core_major_ver >= 5) {
 		c->ops.trigger_flush = dpu_hw_ctl_trigger_flush_v1;
 		c->ops.setup_intf_cfg = dpu_hw_ctl_intf_cfg_v1;
+		c->ops.check_intf_cfg = dpu_hw_ctl_check_intf_cfg_v1;
 		c->ops.reset_intf_cfg = dpu_hw_ctl_reset_intf_cfg_v1;
 		c->ops.update_pending_flush_intf =
 			dpu_hw_ctl_update_pending_flush_intf_v1;
