@@ -549,6 +549,40 @@ void msm_dp_aux_reconfig(struct drm_dp_aux *msm_dp_aux)
 	msm_dp_aux_reset(aux);
 }
 
+/*
+ * Hold off AUX transfers, as across a reset of the display core: see
+ * msm_dp_handoff_reset_begin().  @subclass tells apart the AUX channels of
+ * the controllers held at once, for lockdep.
+ */
+void msm_dp_aux_lock(struct drm_dp_aux *msm_dp_aux, unsigned int subclass)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+
+	mutex_lock_nested(&aux->mutex, subclass);
+}
+
+void msm_dp_aux_unlock(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+
+	mutex_unlock(&aux->mutex);
+}
+
+/* msm_dp_aux_init(), with msm_dp_aux_lock() held */
+void msm_dp_aux_init_locked(struct drm_dp_aux *msm_dp_aux)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+
+	lockdep_assert_held(&aux->mutex);
+
+	msm_dp_aux_enable(aux);
+	aux->retry_cnt = 0;
+	aux->initted = true;
+}
+
 void msm_dp_aux_init(struct drm_dp_aux *msm_dp_aux)
 {
 	struct msm_dp_aux_private *aux;
@@ -561,11 +595,7 @@ void msm_dp_aux_init(struct drm_dp_aux *msm_dp_aux)
 	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
 
 	mutex_lock(&aux->mutex);
-
-	msm_dp_aux_enable(aux);
-	aux->retry_cnt = 0;
-	aux->initted = true;
-
+	msm_dp_aux_init_locked(msm_dp_aux);
 	mutex_unlock(&aux->mutex);
 }
 
