@@ -90,6 +90,12 @@ struct dpu_encoder_phys;
  *                              on idle power collapse prepare
  * @restore:			Restore all the encoder configs.
  * @get_line_count:		Obtain current vertical line count
+ * @check_retime:		Whether the running timing engine can change
+ *				from one mode to another, which differ in the
+ *				vertical front porch alone, without a modeset
+ * @prepare_retime:		Compute the timing engine registers a mode
+ *				changes, see dpu_hw_intf_ops.setup_vtotal, and
+ *				check that the hardware can take them
  */
 
 struct dpu_encoder_phys_ops {
@@ -118,6 +124,12 @@ struct dpu_encoder_phys_ops {
 	void (*cleanup_wb_job)(struct dpu_encoder_phys *phys_enc,
 			struct drm_writeback_job *job);
 	bool (*is_valid_for_commit)(struct dpu_encoder_phys *phys_enc);
+	int (*check_retime)(struct dpu_encoder_phys *phys_enc,
+			    const struct drm_display_mode *old_mode,
+			    const struct drm_display_mode *new_mode);
+	int (*prepare_retime)(struct dpu_encoder_phys *phys_enc,
+			      const struct drm_display_mode *mode,
+			      struct dpu_hw_intf_vtotal *vtotal);
 };
 
 /**

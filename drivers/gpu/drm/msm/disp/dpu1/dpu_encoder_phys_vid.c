@@ -208,7 +208,7 @@ static u32 programmable_fetch_get_num_lines(
 }
 
 /*
- * programmable_fetch_config: Programs HW to prefetch lines by offsetting
+ * programmable_fetch_get: Computes the prefetch of lines by offsetting
  *	the start of fetch into the vertical front porch for cases where the
  *	vsync pulse width and vertical back porch time is insufficient
  *
@@ -216,19 +216,20 @@ static u32 programmable_fetch_get_num_lines(
  *	HW layer requires VSYNC counter of first pixel of tgt VFP line.
  *
  * @timing: Pointer to the intf timing information for the requested mode
+ * @f: Returns the programmable fetch setup
+ *
+ * Returns the number of fetch lines in the vertical front porch.
  */
-static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
-				      const struct dpu_hw_intf_timing_params *timing)
+static u32 programmable_fetch_get(struct dpu_encoder_phys *phys_enc,
+				  const struct dpu_hw_intf_timing_params *timing,
+				  struct dpu_hw_intf_prog_fetch *f)
 {
-	struct dpu_hw_intf_prog_fetch f = { 0 };
 	u32 vfp_fetch_lines = 0;
 	u32 horiz_total = 0;
 	u32 vert_total = 0;
 	u32 vfp_fetch_start_vsync_counter = 0;
-	unsigned long lock_flags;
 
-	if (WARN_ON_ONCE(!phys_enc->hw_intf->ops.setup_prg_fetch))
-		return;
+	memset(f, 0, sizeof(*f));
 
 	vfp_fetch_lines = programmable_fetch_get_num_lines(phys_enc, timing);
 	if (vfp_fetch_lines) {
@@ -236,30 +237,78 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
 		horiz_total = get_horizontal_total(timing);
 		vfp_fetch_start_vsync_counter =
 		    (vert_total - vfp_fetch_lines) * horiz_total + 1;
-		f.enable = 1;
-		f.fetch_start = vfp_fetch_start_vsync_counter;
+		f->enable = 1;
+		f->fetch_start = vfp_fetch_start_vsync_counter;
 	}
 
 	DPU_DEBUG_VIDENC(phys_enc,
 		"vfp_fetch_lines %u vfp_fetch_start_vsync_counter %u\n",
 		vfp_fetch_lines, vfp_fetch_start_vsync_counter);
 
+	return vfp_fetch_lines;
+}
+
+/*
+ * programmable_fetch_config: Programs HW to prefetch lines, see
+ *	programmable_fetch_get()
+ *
+ * @timing: Pointer to the intf timing information for the requested mode
+ */
+static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
+				      const struct dpu_hw_intf_timing_params *timing)
+{
+	struct dpu_hw_intf_prog_fetch f;
+	unsigned long lock_flags;
+
+	if (WARN_ON_ONCE(!phys_enc->hw_intf->ops.setup_prg_fetch))
+		return;
+
+	programmable_fetch_get(phys_enc, timing, &f);
+
 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
 	phys_enc->hw_intf->ops.setup_prg_fetch(phys_enc->hw_intf, &f);
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 }
 
+/*
+ * The INTF timing of @phys_enc for @drm_mode: each of two interfaces, and an
+ * interface sending YUV 4:2:0, takes half the horizontal timing.
+ */
+static void dpu_encoder_phys_vid_get_timing(struct dpu_encoder_phys *phys_enc,
+					    const struct drm_display_mode *drm_mode,
+					    u32 fmt_fourcc,
+					    struct dpu_hw_intf_timing_params *timing)
+{
+	struct drm_display_mode mode;
+
+	drm_mode_init(&mode, drm_mode);
+
+	if (phys_enc->split_role != ENC_ROLE_SOLO || fmt_fourcc == DRM_FORMAT_YUV420) {
+		mode.hdisplay >>= 1;
+		mode.htotal >>= 1;
+		mode.hsync_start >>= 1;
+		mode.hsync_end >>= 1;
+		mode.hskew >>= 1;
+
+		DPU_DEBUG_VIDENC(phys_enc,
+				 "split_role %d, halve horizontal %d %d %d %d %d\n",
+				 phys_enc->split_role,
+				 mode.hdisplay, mode.htotal,
+				 mode.hsync_start, mode.hsync_end,
+				 mode.hskew);
+	}
+
+	drm_mode_to_intf_timing_params(phys_enc, &mode, timing);
+}
+
 static void dpu_encoder_phys_vid_setup_timing_engine(
 		struct dpu_encoder_phys *phys_enc)
 {
-	struct drm_display_mode mode;
 	struct dpu_hw_intf_timing_params timing_params = { 0 };
 	const struct msm_format *fmt = NULL;
 	u32 fmt_fourcc;
 	unsigned long lock_flags;
 	struct dpu_hw_intf_cfg intf_cfg = { 0 };
-
-	drm_mode_init(&mode, &phys_enc->cached_mode);
 
 	if (!phys_enc->hw_ctl->ops.setup_intf_cfg) {
 		DPU_ERROR("invalid encoder %d\n", phys_enc != NULL);
@@ -272,26 +321,12 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	}
 
 	DPU_DEBUG_VIDENC(phys_enc, "enabling mode:\n");
-	drm_mode_debug_printmodeline(&mode);
+	drm_mode_debug_printmodeline(&phys_enc->cached_mode);
 
 	fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
 
-	if (phys_enc->split_role != ENC_ROLE_SOLO || fmt_fourcc == DRM_FORMAT_YUV420) {
-		mode.hdisplay >>= 1;
-		mode.htotal >>= 1;
-		mode.hsync_start >>= 1;
-		mode.hsync_end >>= 1;
-		mode.hskew >>= 1;
-
-		DPU_DEBUG_VIDENC(phys_enc,
-			"split_role %d, halve horizontal %d %d %d %d %d\n",
-			phys_enc->split_role,
-			mode.hdisplay, mode.htotal,
-			mode.hsync_start, mode.hsync_end,
-			mode.hskew);
-	}
-
-	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
+	dpu_encoder_phys_vid_get_timing(phys_enc, &phys_enc->cached_mode,
+					fmt_fourcc, &timing_params);
 
 	fmt = mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0);
 	DPU_DEBUG_VIDENC(phys_enc, "fmt_fourcc 0x%X\n", fmt_fourcc);
@@ -731,6 +766,84 @@ static int dpu_encoder_phys_vid_get_frame_count(
 	return s.frame_count;
 }
 
+/*
+ * Whether the running timing engine can change from @old_mode to @new_mode,
+ * which differ in the vertical front porch alone, by writing the frame length
+ * and the programmable fetch start, see dpu_hw_intf_ops.setup_vtotal. The
+ * other timing registers count from the start of the vertical sync, so they
+ * stay. DisplayPort interfaces move the front porch into the back porch, so
+ * this is for DSI ones only, which send RGB.
+ */
+static int dpu_encoder_phys_vid_check_retime(struct dpu_encoder_phys *phys_enc,
+					     const struct drm_display_mode *old_mode,
+					     const struct drm_display_mode *new_mode)
+{
+	struct dpu_hw_intf *intf = phys_enc->hw_intf;
+	struct dpu_hw_intf_timing_params old_timing, new_timing;
+	struct dpu_hw_intf_prog_fetch old_fetch, new_fetch;
+	u32 old_lines, new_lines;
+
+	if (!intf || intf->cap->type != INTF_DSI ||
+	    !intf->ops.get_vtotal || !intf->ops.setup_vtotal ||
+	    !intf->ops.get_line_count || !intf->ops.get_status)
+		return -EOPNOTSUPP;
+
+	dpu_encoder_phys_vid_get_timing(phys_enc, old_mode, DRM_FORMAT_RGB888,
+					&old_timing);
+	dpu_encoder_phys_vid_get_timing(phys_enc, new_mode, DRM_FORMAT_RGB888,
+					&new_timing);
+	if (!old_timing.height || !new_timing.height)
+		return -EINVAL;
+
+	/* the programmable fetch stays on or off, over as many lines */
+	old_lines = programmable_fetch_get(phys_enc, &old_timing, &old_fetch);
+	new_lines = programmable_fetch_get(phys_enc, &new_timing, &new_fetch);
+	if (old_lines != new_lines || old_fetch.enable != new_fetch.enable)
+		return -EINVAL;
+
+	return 0;
+}
+
+/*
+ * The frame length and the programmable fetch for @mode, as
+ * dpu_encoder_phys_vid_setup_timing_engine() computes them, for a timing
+ * engine that keeps its line length and its programmable fetch on or off.
+ */
+static int dpu_encoder_phys_vid_prepare_retime(struct dpu_encoder_phys *phys_enc,
+					       const struct drm_display_mode *mode,
+					       struct dpu_hw_intf_vtotal *vtotal)
+{
+	struct dpu_hw_intf *intf = phys_enc->hw_intf;
+	struct dpu_hw_intf_timing_params timing;
+	struct dpu_hw_intf_vtotal hw;
+
+	if (!intf || intf->cap->type != INTF_DSI ||
+	    !intf->ops.get_vtotal || !intf->ops.setup_vtotal)
+		return -EOPNOTSUPP;
+
+	dpu_encoder_phys_vid_get_timing(phys_enc, mode, DRM_FORMAT_RGB888,
+					&timing);
+	if (!timing.height)
+		return -EINVAL;
+
+	vtotal->hsync_period = get_horizontal_total(&timing);
+	vtotal->vsync_period = get_vertical_total(&timing) *
+			       vtotal->hsync_period;
+	programmable_fetch_get(phys_enc, &timing, &vtotal->fetch);
+
+	intf->ops.get_vtotal(intf, &hw);
+	if (hw.hsync_period != vtotal->hsync_period ||
+	    hw.fetch.enable != vtotal->fetch.enable) {
+		DPU_ERROR_RATELIMITED("intf%d runs line length %u, fetch %u, mode needs %u, %u\n",
+				      intf->idx - INTF_0, hw.hsync_period,
+				      hw.fetch.enable, vtotal->hsync_period,
+				      vtotal->fetch.enable);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 {
 	ops->is_master = dpu_encoder_phys_vid_is_master;
@@ -747,6 +860,8 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 	ops->needs_single_flush = dpu_encoder_phys_vid_needs_single_flush;
 	ops->get_line_count = dpu_encoder_phys_vid_get_line_count;
 	ops->get_frame_count = dpu_encoder_phys_vid_get_frame_count;
+	ops->check_retime = dpu_encoder_phys_vid_check_retime;
+	ops->prepare_retime = dpu_encoder_phys_vid_prepare_retime;
 }
 
 /**
