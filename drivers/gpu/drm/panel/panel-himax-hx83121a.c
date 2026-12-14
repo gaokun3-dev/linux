@@ -38,6 +38,12 @@ MODULE_PARM_DESC(enable_dsc, "enable DSC on the panel (default: true)");
 #define HIMAX_CABC_UI		0x01
 #define HIMAX_CABC_MAX		0x03
 
+/*
+ * The level the UEFI's init sequences of both panels leave (51 04 FF), so that
+ * a panel taken over lit keeps its brightness when the backlight is enabled.
+ */
+#define HIMAX_FW_BRIGHTNESS	0x04ff
+
 struct himax {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi[2];
@@ -436,7 +442,7 @@ himax_create_backlight(struct himax *ctx)
 	struct device *dev = &to_primary_dsi(ctx)->dev;
 	const struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
-		.brightness = 512,
+		.brightness = HIMAX_FW_BRIGHTNESS,
 		.max_brightness = 4095,
 		.scale = BACKLIGHT_SCALE_LINEAR,
 	};
