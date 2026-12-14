@@ -15,10 +15,16 @@ struct dpu_hw_merge_3d;
  * struct dpu_hw_merge_3d_ops : Interface to the merge_3d Hw driver functions
  *  Assumption is these functions will be called after clocks are enabled
  *  @setup_3d_mode : enable 3D merge
+ *  @check_3d_mode : whether the block runs as @setup_3d_mode leaves it for
+ *		     the mode; 0 if so, else an error and what differs in the
+ *		     message buffer
  */
 struct dpu_hw_merge_3d_ops {
 	void (*setup_3d_mode)(struct dpu_hw_merge_3d *merge_3d,
 			enum dpu_3d_blend_mode mode_3d);
+	int (*check_3d_mode)(struct dpu_hw_merge_3d *merge_3d,
+			     enum dpu_3d_blend_mode mode_3d,
+			     char *msg, size_t len);
 
 };
 
