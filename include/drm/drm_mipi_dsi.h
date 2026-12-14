@@ -105,13 +105,21 @@ struct mipi_dsi_host_ops {
  *	link the firmware left running for a lit display, at most until its
  *	peripheral is first prepared.  Until then the peripheral should leave
  *	its reset line and supplies as the firmware left them; it still has to
- *	initialise itself fully in that first prepare.
+ *	initialise itself fully in that first prepare, unless
+ *	@firmware_display_adopted is set by then.
+ * @firmware_display_adopted: set before the peripheral is first prepared,
+ *	with @firmware_display_kept, when the host takes over the link the
+ *	firmware left running as it runs, without stopping or reprogramming
+ *	it.  The peripheral should then keep the state the firmware put it in
+ *	rather than reset and initialise itself.  Cleared when the host powers
+ *	the link off.
  */
 struct mipi_dsi_host {
 	struct device *dev;
 	const struct mipi_dsi_host_ops *ops;
 	struct list_head list;
 	bool firmware_display_kept;
+	bool firmware_display_adopted;
 };
 
 int mipi_dsi_host_register(struct mipi_dsi_host *host);
