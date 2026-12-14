@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+/*
+ * Huawei MateBook E Go 2023 (gaokun3) board-specific EL2 additions.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/firmware/qcom,scm.h>
+
+&remoteproc_adsp {
+	qcom,broken-reset;
+};
+
+&remoteproc_nsp0 {
+	qcom,broken-reset;
+};
+
+&remoteproc_slpi {
+	qcom,broken-reset;
+};
+
+&scm {
+	qcom,shm-bridge-vmid = <QCOM_SCM_VMID_SELF_OWNER>;
+};
+
+&iris {
+	video-firmware {
+		iommus = <&apps_smmu 0x2a02 0x400>;
+	};
+};
