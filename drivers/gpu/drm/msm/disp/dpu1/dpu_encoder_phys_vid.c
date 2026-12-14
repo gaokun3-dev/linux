@@ -301,6 +301,25 @@ static void dpu_encoder_phys_vid_get_timing(struct dpu_encoder_phys *phys_enc,
 	drm_mode_to_intf_timing_params(phys_enc, &mode, timing);
 }
 
+/* The CTL setup of the interface of @phys_enc */
+static void dpu_encoder_phys_vid_get_intf_cfg(struct dpu_encoder_phys *phys_enc,
+					      struct dpu_hw_intf_cfg *intf_cfg)
+{
+	memset(intf_cfg, 0, sizeof(*intf_cfg));
+
+	if (phys_enc->hw_cdm)
+		intf_cfg->cdm = phys_enc->hw_cdm->idx;
+	intf_cfg->intf = phys_enc->hw_intf->idx;
+	if (phys_enc->split_role == ENC_ROLE_MASTER)
+		intf_cfg->intf_master = phys_enc->hw_intf->idx;
+	intf_cfg->intf_mode_sel = DPU_CTL_MODE_SEL_VID;
+	intf_cfg->stream_sel = 0; /* Don't care value for video mode */
+	intf_cfg->mode_3d = dpu_encoder_helper_get_3d_blend_mode(phys_enc);
+	intf_cfg->dsc = dpu_encoder_helper_get_dsc(phys_enc);
+	if (intf_cfg->mode_3d && phys_enc->hw_pp->merge_3d)
+		intf_cfg->merge_3d = phys_enc->hw_pp->merge_3d->idx;
+}
+
 static void dpu_encoder_phys_vid_setup_timing_engine(
 		struct dpu_encoder_phys *phys_enc)
 {
@@ -308,7 +327,8 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	const struct msm_format *fmt = NULL;
 	u32 fmt_fourcc;
 	unsigned long lock_flags;
-	struct dpu_hw_intf_cfg intf_cfg = { 0 };
+	struct dpu_hw_intf_cfg intf_cfg;
+	bool adopted = dpu_encoder_fw_adopted(phys_enc->parent);
 
 	if (!phys_enc->hw_ctl->ops.setup_intf_cfg) {
 		DPU_ERROR("invalid encoder %d\n", phys_enc != NULL);
@@ -331,21 +351,16 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	fmt = mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0);
 	DPU_DEBUG_VIDENC(phys_enc, "fmt_fourcc 0x%X\n", fmt_fourcc);
 
-	if (phys_enc->hw_cdm)
-		intf_cfg.cdm = phys_enc->hw_cdm->idx;
-	intf_cfg.intf = phys_enc->hw_intf->idx;
-	if (phys_enc->split_role == ENC_ROLE_MASTER)
-		intf_cfg.intf_master = phys_enc->hw_intf->idx;
-	intf_cfg.intf_mode_sel = DPU_CTL_MODE_SEL_VID;
-	intf_cfg.stream_sel = 0; /* Don't care value for video mode */
-	intf_cfg.mode_3d = dpu_encoder_helper_get_3d_blend_mode(phys_enc);
-	intf_cfg.dsc = dpu_encoder_helper_get_dsc(phys_enc);
-	if (intf_cfg.mode_3d && phys_enc->hw_pp->merge_3d)
-		intf_cfg.merge_3d = phys_enc->hw_pp->merge_3d->idx;
+	dpu_encoder_phys_vid_get_intf_cfg(phys_enc, &intf_cfg);
 
 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
-	phys_enc->hw_intf->ops.setup_timing_gen(phys_enc->hw_intf,
-			&timing_params, fmt);
+	/*
+	 * A timing engine taken over from the firmware runs the timing already
+	 * but for its frame length, which dpu_encoder_retime() changes.
+	 */
+	if (!adopted)
+		phys_enc->hw_intf->ops.setup_timing_gen(phys_enc->hw_intf,
+				&timing_params, fmt);
 	phys_enc->hw_ctl->ops.setup_intf_cfg(phys_enc->hw_ctl, &intf_cfg);
 
 	/* setup which pp blk will connect to this intf */
@@ -359,7 +374,8 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 
-	programmable_fetch_config(phys_enc, &timing_params);
+	if (!adopted)
+		programmable_fetch_config(phys_enc, &timing_params);
 }
 
 static void dpu_encoder_phys_vid_vblank_irq(void *arg)
@@ -685,6 +701,18 @@ static void dpu_encoder_phys_vid_handle_post_kickoff(
 	unsigned long lock_flags;
 
 	/*
+	 * Taken over from the firmware: the master's timing engine runs and
+	 * drives the slave's in step, which the firmware leaves off. Turning
+	 * the slave's on would start it out of step.
+	 */
+	if (phys_enc->enable_state == DPU_ENC_ENABLING &&
+	    !dpu_encoder_phys_vid_is_master(phys_enc) &&
+	    dpu_encoder_fw_adopted(phys_enc->parent)) {
+		phys_enc->enable_state = DPU_ENC_ENABLED;
+		return;
+	}
+
+	/*
 	 * Video mode must flush CTL before enabling timing engine
 	 * Video encoders need to turn on their interfaces now
 	 */
@@ -844,6 +872,83 @@ static int dpu_encoder_phys_vid_prepare_retime(struct dpu_encoder_phys *phys_enc
 	return 0;
 }
 
+/*
+ * Whether the interface the firmware left running runs @mode through the
+ * blocks assigned to @phys_enc, but for its frame length, which
+ * dpu_encoder_retime() changes: the timing registers, the pingpong block that
+ * feeds it, its 3D merge block, the CTL that drives it with the interfaces
+ * and 3D merge blocks in @intf_mask and @merge_3d_mask, and a line length and
+ * programmable fetch that let setup_vtotal change the frame length.  The
+ * master's timing engine runs; the firmware leaves the slave's off.
+ */
+static int dpu_encoder_phys_vid_check_adopt(struct dpu_encoder_phys *phys_enc,
+					    const struct drm_display_mode *mode,
+					    u32 intf_mask, u32 merge_3d_mask,
+					    char *msg, size_t len)
+{
+	struct dpu_hw_intf *intf = phys_enc->hw_intf;
+	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+	struct dpu_hw_intf_timing_params timing;
+	struct dpu_hw_intf_status status = { 0 };
+	struct dpu_hw_intf_vtotal vtotal;
+	struct dpu_hw_intf_cfg intf_cfg;
+	struct dpu_hw_merge_3d *merge_3d;
+	const struct msm_format *fmt;
+	int ret;
+
+	if (!intf || !ctl || !phys_enc->hw_pp || phys_enc->hw_cdm ||
+	    !intf->ops.check_timing || !intf->ops.get_status ||
+	    !ctl->ops.check_intf_cfg) {
+		snprintf(msg, len, "INTF_%d cannot be taken over",
+			 intf ? intf->idx - INTF_0 : -1);
+		return -EOPNOTSUPP;
+	}
+
+	if (dpu_encoder_phys_vid_is_master(phys_enc)) {
+		intf->ops.get_status(intf, &status);
+		if (!status.is_en) {
+			snprintf(msg, len, "INTF_%d timing engine is off",
+				 intf->idx - INTF_0);
+			return -EINVAL;
+		}
+	}
+
+	fmt = mdp_get_format(&phys_enc->dpu_kms->base, DRM_FORMAT_RGB888, 0);
+	dpu_encoder_phys_vid_get_timing(phys_enc, mode, DRM_FORMAT_RGB888,
+					&timing);
+	ret = intf->ops.check_timing(intf, &timing, fmt, phys_enc->hw_pp->idx,
+				     msg, len);
+	if (ret)
+		return ret;
+
+	ret = dpu_encoder_phys_vid_prepare_retime(phys_enc, mode, &vtotal);
+	if (ret) {
+		snprintf(msg, len, "INTF_%d cannot change its frame length",
+			 intf->idx - INTF_0);
+		return ret;
+	}
+
+	dpu_encoder_phys_vid_get_intf_cfg(phys_enc, &intf_cfg);
+
+	/* setup_timing_engine sets it up for the mode, 3D or not */
+	merge_3d = phys_enc->hw_pp->merge_3d;
+	if (merge_3d) {
+		if (!merge_3d->ops.check_3d_mode) {
+			snprintf(msg, len, "MERGE_3D_%d cannot be taken over",
+				 merge_3d->idx - MERGE_3D_0);
+			return -EOPNOTSUPP;
+		}
+
+		ret = merge_3d->ops.check_3d_mode(merge_3d, intf_cfg.mode_3d,
+						  msg, len);
+		if (ret)
+			return ret;
+	}
+
+	return ctl->ops.check_intf_cfg(ctl, &intf_cfg, intf_mask,
+				       merge_3d_mask, msg, len);
+}
+
 static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 {
 	ops->is_master = dpu_encoder_phys_vid_is_master;
@@ -862,6 +967,7 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 	ops->get_frame_count = dpu_encoder_phys_vid_get_frame_count;
 	ops->check_retime = dpu_encoder_phys_vid_check_retime;
 	ops->prepare_retime = dpu_encoder_phys_vid_prepare_retime;
+	ops->check_adopt = dpu_encoder_phys_vid_check_adopt;
 }
 
 /**

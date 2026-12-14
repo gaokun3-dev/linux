@@ -90,6 +90,19 @@ struct dpu_hw_mdp_ops {
 			struct split_pipe_cfg *p);
 
 	/**
+	 * @check_split_pipe : whether the MDP top runs what
+	 * @setup_split_pipe programs; 0 if so, else an error and what
+	 * differs in the message buffer
+	 * @mdp  : mdp top context driver
+	 * @cfg  : upper and lower part of pipe configuration
+	 * @msg  : message buffer
+	 * @len  : size of @msg
+	 */
+	int (*check_split_pipe)(struct dpu_hw_mdp *mdp,
+				const struct split_pipe_cfg *cfg,
+				char *msg, size_t len);
+
+	/**
 	 * @setup_traffic_shaper : programs traffic shaper control.
 	 * @mdp  : mdp top context driver
 	 * @cfg  : traffic shaper configuration

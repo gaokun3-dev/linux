@@ -100,11 +100,35 @@
 #define INTF_CFG2_DCE_DATA_COMPRESS     BIT(12)
 
 
-static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
-		const struct dpu_hw_intf_timing_params *p,
-		const struct msm_format *fmt)
+/* Timing engine register values for a mode, see dpu_hw_intf_compute_timing() */
+struct dpu_hw_intf_timing_regs {
+	u32 hsync_ctl;
+	u32 vsync_period;
+	u32 vsync_pulse_width;
+	u32 display_hctl;
+	u32 display_v_start;
+	u32 display_v_end;
+	u32 active_hctl;
+	u32 active_v_start;
+	u32 active_v_end;
+	u32 polarity_ctl;
+	u32 intf_cfg;		/* bits set in INTF_CONFIG, which keeps the others */
+	u32 panel_format;
+	u32 intf_cfg2;
+	u32 display_data_hctl;
+	u32 active_data_hctl;
+};
+
+/* The bits of INTF_CONFIG2 that dpu_hw_intf_compute_timing() sets or clears */
+#define INTF_CFG2_TIMING_BITS \
+	(INTF_CFG2_DATABUS_WIDEN | INTF_CFG2_DATA_HCTL_EN | INTF_CFG2_DCE_DATA_COMPRESS)
+
+/* The timing engine registers setup_timing_gen writes for @p and @fmt */
+static void dpu_hw_intf_compute_timing(struct dpu_hw_intf *intf,
+				       const struct dpu_hw_intf_timing_params *p,
+				       const struct msm_format *fmt,
+				       struct dpu_hw_intf_timing_regs *r)
 {
-	struct dpu_hw_blk_reg_map *c = &intf->hw;
 	u32 hsync_period, vsync_period;
 	u32 display_v_start, display_v_end;
 	u32 hsync_start_x, hsync_end_x;
@@ -114,13 +138,10 @@ static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
 	u32 active_hctl, display_hctl, hsync_ctl;
 	u32 polarity_ctl, den_polarity;
 	u32 panel_format;
-	u32 intf_cfg, intf_cfg2 = 0;
+	u32 intf_cfg = 0, intf_cfg2 = 0;
 	u32 display_data_hctl = 0, active_data_hctl = 0;
 	u32 data_width;
 	bool dp_intf = false;
-
-	/* read interface_cfg */
-	intf_cfg = DPU_REG_READ(c, INTF_CONFIG);
 
 	if (intf->cap->type == INTF_DP)
 		dp_intf = true;
@@ -240,36 +261,129 @@ static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
 				(BPC8 << 4) |
 				(0x21 << 8));
 
-	DPU_REG_WRITE(c, INTF_HSYNC_CTL, hsync_ctl);
-	DPU_REG_WRITE(c, INTF_VSYNC_PERIOD_F0, vsync_period * hsync_period);
-	DPU_REG_WRITE(c, INTF_VSYNC_PULSE_WIDTH_F0,
-			p->vsync_pulse_width * hsync_period);
-	DPU_REG_WRITE(c, INTF_DISPLAY_HCTL, display_hctl);
-	DPU_REG_WRITE(c, INTF_DISPLAY_V_START_F0, display_v_start);
-	DPU_REG_WRITE(c, INTF_DISPLAY_V_END_F0, display_v_end);
-	DPU_REG_WRITE(c, INTF_ACTIVE_HCTL,  active_hctl);
-	DPU_REG_WRITE(c, INTF_ACTIVE_V_START_F0, active_v_start);
-	DPU_REG_WRITE(c, INTF_ACTIVE_V_END_F0, active_v_end);
+	/*
+	 * DATA_HCTL_EN controls data timing which can be different from
+	 * video timing. It is recommended to enable it for all cases, except
+	 * if compression is enabled in 1 pixel per clock mode
+	 */
+	if (!(p->compression_en && !p->wide_bus_en))
+		intf_cfg2 |= INTF_CFG2_DATA_HCTL_EN;
+
+	r->hsync_ctl = hsync_ctl;
+	r->vsync_period = vsync_period * hsync_period;
+	r->vsync_pulse_width = p->vsync_pulse_width * hsync_period;
+	r->display_hctl = display_hctl;
+	r->display_v_start = display_v_start;
+	r->display_v_end = display_v_end;
+	r->active_hctl = active_hctl;
+	r->active_v_start = active_v_start;
+	r->active_v_end = active_v_end;
+	r->polarity_ctl = polarity_ctl;
+	r->intf_cfg = intf_cfg;
+	r->panel_format = panel_format;
+	r->intf_cfg2 = intf_cfg2;
+	r->display_data_hctl = display_data_hctl;
+	r->active_data_hctl = active_data_hctl;
+}
+
+static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
+					    const struct dpu_hw_intf_timing_params *p,
+					    const struct msm_format *fmt)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+	struct dpu_hw_intf_timing_regs r;
+
+	dpu_hw_intf_compute_timing(intf, p, fmt, &r);
+
+	DPU_REG_WRITE(c, INTF_HSYNC_CTL, r.hsync_ctl);
+	DPU_REG_WRITE(c, INTF_VSYNC_PERIOD_F0, r.vsync_period);
+	DPU_REG_WRITE(c, INTF_VSYNC_PULSE_WIDTH_F0, r.vsync_pulse_width);
+	DPU_REG_WRITE(c, INTF_DISPLAY_HCTL, r.display_hctl);
+	DPU_REG_WRITE(c, INTF_DISPLAY_V_START_F0, r.display_v_start);
+	DPU_REG_WRITE(c, INTF_DISPLAY_V_END_F0, r.display_v_end);
+	DPU_REG_WRITE(c, INTF_ACTIVE_HCTL, r.active_hctl);
+	DPU_REG_WRITE(c, INTF_ACTIVE_V_START_F0, r.active_v_start);
+	DPU_REG_WRITE(c, INTF_ACTIVE_V_END_F0, r.active_v_end);
 	DPU_REG_WRITE(c, INTF_BORDER_COLOR, p->border_clr);
 	DPU_REG_WRITE(c, INTF_UNDERFLOW_COLOR, p->underflow_clr);
 	DPU_REG_WRITE(c, INTF_HSYNC_SKEW, p->hsync_skew);
-	DPU_REG_WRITE(c, INTF_POLARITY_CTL, polarity_ctl);
+	DPU_REG_WRITE(c, INTF_POLARITY_CTL, r.polarity_ctl);
 	DPU_REG_WRITE(c, INTF_FRAME_LINE_COUNT_EN, 0x3);
-	DPU_REG_WRITE(c, INTF_CONFIG, intf_cfg);
-	DPU_REG_WRITE(c, INTF_PANEL_FORMAT, panel_format);
+	DPU_REG_WRITE(c, INTF_CONFIG, DPU_REG_READ(c, INTF_CONFIG) | r.intf_cfg);
+	DPU_REG_WRITE(c, INTF_PANEL_FORMAT, r.panel_format);
 	if (intf->mdss_ver->core_major_ver >= 5) {
-		/*
-		 * DATA_HCTL_EN controls data timing which can be different from
-		 * video timing. It is recommended to enable it for all cases, except
-		 * if compression is enabled in 1 pixel per clock mode
-		 */
-		if (!(p->compression_en && !p->wide_bus_en))
-			intf_cfg2 |= INTF_CFG2_DATA_HCTL_EN;
-
-		DPU_REG_WRITE(c, INTF_CONFIG2, intf_cfg2);
-		DPU_REG_WRITE(c, INTF_DISPLAY_DATA_HCTL, display_data_hctl);
-		DPU_REG_WRITE(c, INTF_ACTIVE_DATA_HCTL, active_data_hctl);
+		DPU_REG_WRITE(c, INTF_CONFIG2, r.intf_cfg2);
+		DPU_REG_WRITE(c, INTF_DISPLAY_DATA_HCTL, r.display_data_hctl);
+		DPU_REG_WRITE(c, INTF_ACTIVE_DATA_HCTL, r.active_data_hctl);
 	}
+}
+
+/*
+ * Whether the timing engine, fed by @pp, runs the timing setup_timing_gen
+ * would program for @p and @fmt, but for the frame length and the start of
+ * the programmable fetch, which setup_vtotal changes on a running engine.
+ * Without DSC the panel format has to match in full; with DSC its bits per
+ * component read back as 0.  Of INTF_CONFIG and INTF_CONFIG2 only the bits
+ * setup_timing_gen sets are compared.
+ */
+static int dpu_hw_intf_check_timing(struct dpu_hw_intf *intf,
+				    const struct dpu_hw_intf_timing_params *p,
+				    const struct msm_format *fmt,
+				    enum dpu_pingpong pp, char *msg, size_t len)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+	struct dpu_hw_intf_timing_regs r;
+	unsigned int i;
+
+	dpu_hw_intf_compute_timing(intf, p, fmt, &r);
+
+	const struct {
+		const char *name;
+		u32 reg, mask, want;
+	} chk[] = {
+		{ "HSYNC_CTL", INTF_HSYNC_CTL, ~0, r.hsync_ctl },
+		{ "VSYNC_PULSE_WIDTH_F0", INTF_VSYNC_PULSE_WIDTH_F0, ~0,
+		  r.vsync_pulse_width },
+		{ "DISPLAY_V_START_F0", INTF_DISPLAY_V_START_F0, ~0,
+		  r.display_v_start },
+		{ "DISPLAY_V_END_F0", INTF_DISPLAY_V_END_F0, ~0, r.display_v_end },
+		{ "ACTIVE_V_START_F0", INTF_ACTIVE_V_START_F0, ~0,
+		  r.active_v_start },
+		{ "ACTIVE_V_END_F0", INTF_ACTIVE_V_END_F0, ~0, r.active_v_end },
+		{ "DISPLAY_HCTL", INTF_DISPLAY_HCTL, ~0, r.display_hctl },
+		{ "ACTIVE_HCTL", INTF_ACTIVE_HCTL, ~0, r.active_hctl },
+		{ "HSYNC_SKEW", INTF_HSYNC_SKEW, ~0, p->hsync_skew },
+		{ "POLARITY_CTL", INTF_POLARITY_CTL, ~0, r.polarity_ctl },
+		{ "CONFIG", INTF_CONFIG,
+		  INTF_CFG_ACTIVE_H_EN | INTF_CFG_ACTIVE_V_EN, r.intf_cfg },
+		{ "PANEL_FORMAT", INTF_PANEL_FORMAT,
+		  p->compression_en ? ~0x3f : ~0, r.panel_format },
+		{ "CONFIG2", INTF_CONFIG2, INTF_CFG2_TIMING_BITS, r.intf_cfg2 },
+		{ "DISPLAY_DATA_HCTL", INTF_DISPLAY_DATA_HCTL, ~0,
+		  r.display_data_hctl },
+		{ "ACTIVE_DATA_HCTL", INTF_ACTIVE_DATA_HCTL, ~0,
+		  r.active_data_hctl },
+		{ "MUX", INTF_MUX, 0xf, (pp - PINGPONG_0) & 0x7 },
+	};
+
+	/* the data timing and the pingpong mux are there since DPU 5.0 */
+	if (intf->mdss_ver->core_major_ver < 5) {
+		snprintf(msg, len, "INTF_%d is too old", intf->idx - INTF_0);
+		return -EOPNOTSUPP;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(chk); i++) {
+		u32 hw = DPU_REG_READ(c, chk[i].reg) & chk[i].mask;
+
+		if (hw != (chk[i].want & chk[i].mask)) {
+			snprintf(msg, len, "INTF_%d %s is %#x, the mode needs %#x",
+				 intf->idx - INTF_0, chk[i].name, hw,
+				 chk[i].want & chk[i].mask);
+			return -EINVAL;
+		}
+	}
+
+	return 0;
 }
 
 static void dpu_hw_intf_enable_timing_engine(
@@ -671,6 +785,7 @@ struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 	c->ops.collect_misr = dpu_hw_intf_collect_misr;
 	c->ops.get_vtotal = dpu_hw_intf_get_vtotal;
 	c->ops.setup_vtotal = dpu_hw_intf_setup_vtotal;
+	c->ops.check_timing = dpu_hw_intf_check_timing;
 
 	if (mdss_rev->core_major_ver >= 5)
 		c->ops.bind_pingpong_blk = dpu_hw_intf_bind_pingpong_blk;

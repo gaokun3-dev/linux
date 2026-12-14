@@ -60,6 +60,27 @@ static void dpu_hw_setup_split_pipe(struct dpu_hw_mdp *mdp,
 	DPU_REG_WRITE(c, SPLIT_DISPLAY_EN, cfg->en & 0x1);
 }
 
+/*
+ * Whether the MDP top runs the split flush setup_split_pipe programs for
+ * @cfg.  The split display registers are not compared: on SC8280XP they read
+ * 0 after setup_split_pipe set them up for a bonded DSI pair.
+ */
+static int dpu_hw_check_split_pipe(struct dpu_hw_mdp *mdp,
+				   const struct split_pipe_cfg *cfg,
+				   char *msg, size_t len)
+{
+	u32 spare = DPU_REG_READ(&mdp->hw, SSPP_SPARE);
+	u32 want = cfg->split_flush_en ? 0x1 : 0x0;
+
+	if (spare != want) {
+		snprintf(msg, len, "MDP split flush is %#x, not %#x", spare,
+			 want);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 static bool dpu_hw_setup_clk_force_ctrl(struct dpu_hw_mdp *mdp,
 		enum dpu_clk_ctrl_type clk_ctrl, bool enable)
 {
@@ -260,6 +281,7 @@ static void _setup_mdp_ops(struct dpu_hw_mdp_ops *ops,
 			   const struct dpu_mdss_version *mdss_rev)
 {
 	ops->setup_split_pipe = dpu_hw_setup_split_pipe;
+	ops->check_split_pipe = dpu_hw_check_split_pipe;
 	ops->setup_clk_force_ctrl = dpu_hw_setup_clk_force_ctrl;
 	ops->get_danger_status = dpu_hw_get_danger_status;
 

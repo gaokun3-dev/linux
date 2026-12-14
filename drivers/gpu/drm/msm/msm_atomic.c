@@ -334,6 +334,9 @@ fallback:
 	lock_crtcs(kms, crtc_mask);
 	kms->funcs->complete_commit(kms, crtc_mask);
 	unlock_crtcs(kms, crtc_mask);
+
+	/* the commit that took the firmware's pipeline over is flushed */
+	msm_handoff_commit_done(crtc_mask);
 	kms->funcs->disable_commit(kms);
 
 	drm_atomic_helper_commit_hw_done(state);

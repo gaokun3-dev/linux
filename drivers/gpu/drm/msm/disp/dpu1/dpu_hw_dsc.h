@@ -52,6 +52,17 @@ struct dpu_hw_dsc_ops {
 	 */
 	void (*dsc_bind_pingpong_blk)(struct dpu_hw_dsc *hw_dsc,
 				  enum dpu_pingpong pp);
+
+	/**
+	 * @dsc_check_config: whether the encoder already runs what
+	 * dsc_config, dsc_config_thresh and dsc_bind_pingpong_blk would
+	 * program; 0 if so, else an error and what differs in @msg
+	 */
+	int (*dsc_check_config)(struct dpu_hw_dsc *hw_dsc,
+				struct drm_dsc_config *dsc,
+				u32 mode, u32 initial_lines,
+				enum dpu_pingpong pp,
+				char *msg, size_t len);
 };
 
 struct dpu_hw_dsc {

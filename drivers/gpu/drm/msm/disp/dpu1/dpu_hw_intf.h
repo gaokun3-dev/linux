@@ -97,6 +97,11 @@ struct dpu_hw_intf_cmd_mode_cfg {
  *                              start of a timing engine, and nothing else. On a
  *                              running engine, they take effect at the frame
  *                              boundary after the CTL flushes the interface.
+ * @check_timing:               Whether the timing engine, fed by the given
+ *                              pingpong block, runs the timing setup_timing_gen
+ *                              would program, but for the frame length and the
+ *                              programmable fetch start; 0 if so, else an error
+ *                              and what differs in the message buffer
  */
 struct dpu_hw_intf_ops {
 	void (*setup_timing_gen)(struct dpu_hw_intf *intf,
@@ -139,6 +144,11 @@ struct dpu_hw_intf_ops {
 
 	void (*setup_vtotal)(struct dpu_hw_intf *intf,
 			     const struct dpu_hw_intf_vtotal *vtotal);
+
+	int (*check_timing)(struct dpu_hw_intf *intf,
+			    const struct dpu_hw_intf_timing_params *p,
+			    const struct msm_format *fmt,
+			    enum dpu_pingpong pp, char *msg, size_t len);
 };
 
 struct dpu_hw_intf {

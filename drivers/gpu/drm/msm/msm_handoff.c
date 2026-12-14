@@ -21,7 +21,8 @@
  * 1: keep the display the firmware left lit until something else needs the
  *    display hardware, see struct msm_handoff.
  * 2: as 1, but DisplayPort controllers resuming, as probing their connectors
- *    does, do not end it.
+ *    does, do not end it, and the first modeset of the display takes it over
+ *    as it runs when it runs the mode asked for, see msm_handoff_adopt().
  */
 static unsigned int fw_handoff = 1;
 
@@ -57,10 +58,10 @@ static const struct kernel_param_ops fw_handoff_ops = {
 
 module_param_cb(fw_handoff, &fw_handoff_ops, &fw_handoff, 0444);
 MODULE_PARM_DESC(fw_handoff,
-		 "Keep the display the firmware left lit at probe: 0 no, 1 until the display hardware is needed (default), 2 also across DisplayPort probes");
+		 "Keep the display the firmware left lit at probe: 0 no, 1 until the display hardware is needed (default), 2 also across DisplayPort probes, and take it over at its first modeset, which changes its frame length once regardless of vfp_fastset");
 
 struct msm_handoff msm_handoff;
-static DEFINE_MUTEX(msm_handoff_lock);
+static DEFINE_MUTEX(msm_handoff_mutex);
 
 /*
  * The framebuffer the firmware scans out: from the EFI GOP when the kernel was
@@ -232,10 +233,16 @@ bool msm_handoff_keeps_dp(void)
 	return fw_handoff >= 2;
 }
 
+/* Whether msm.fw_handoff=2: the first modeset may take the display over */
+bool msm_handoff_may_adopt(void)
+{
+	return fw_handoff >= 2;
+}
+
 /* @kms holds the firmware pipeline now, see msm_handoff_end() */
 void msm_handoff_start(struct msm_kms *kms)
 {
-	guard(mutex)(&msm_handoff_lock);
+	guard(mutex)(&msm_handoff_mutex);
 	msm_handoff.kms = kms;
 	msm_handoff.active = true;
 }
@@ -249,12 +256,93 @@ void msm_handoff_start(struct msm_kms *kms)
  */
 void msm_handoff_end(void)
 {
-	guard(mutex)(&msm_handoff_lock);
+	guard(mutex)(&msm_handoff_mutex);
+	msm_handoff_end_locked();
+}
+
+/* msm_handoff_end(), with msm_handoff_lock() held */
+void msm_handoff_end_locked(void)
+{
+	lockdep_assert_held(&msm_handoff_mutex);
+
 	if (!msm_handoff.active)
 		return;
 
 	msm_handoff.kms->funcs->handoff_end(msm_handoff.kms);
 	msm_handoff.active = false;
+	msm_handoff.kms = NULL;
+}
+
+/*
+ * Hold off the end of the handoff, for the first modeset of the display to
+ * decide between taking the firmware's pipeline over and ending the handoff.
+ */
+void msm_handoff_lock(void)
+{
+	mutex_lock(&msm_handoff_mutex);
+}
+
+void msm_handoff_unlock(void)
+{
+	mutex_unlock(&msm_handoff_mutex);
+}
+
+/* Whether the firmware's pipeline is still kept, with msm_handoff_lock() held */
+bool msm_handoff_active_locked(void)
+{
+	lockdep_assert_held(&msm_handoff_mutex);
+
+	return msm_handoff.active;
+}
+
+/**
+ * msm_handoff_adopt() - the commit being committed takes the firmware's
+ *	pipeline over, with msm_handoff_lock() held
+ * @crtc_mask: CRTCs of that commit
+ *
+ * With msm.fw_handoff=2 the first modeset of the display the firmware left lit
+ * may take its pipeline over as it runs, instead of ending the handoff: the
+ * encoder, the DSI links and the panel adopt the running hardware.  The
+ * handoff is then over for everything else, which no longer stops the
+ * pipeline.  What the KMS held for the pipeline is dropped once the hardware
+ * took the commit's flush and scans out what the commit set up, see
+ * msm_handoff_commit_done().
+ */
+void msm_handoff_adopt(u32 crtc_mask)
+{
+	lockdep_assert_held(&msm_handoff_mutex);
+
+	if (WARN_ON(!msm_handoff.active))
+		return;
+
+	msm_handoff.active = false;
+	WRITE_ONCE(msm_handoff.adopted_crtcs, crtc_mask);
+}
+
+/**
+ * msm_handoff_commit_done() - a commit has been flushed
+ * @crtc_mask: CRTCs of the commit
+ *
+ * After the commit that took the firmware's pipeline over (msm_handoff_adopt())
+ * drop what the KMS held for it, once the hardware took that commit.  If it
+ * has not, as when its flush timed out, the next commit of these CRTCs tries
+ * again.
+ */
+void msm_handoff_commit_done(u32 crtc_mask)
+{
+	if (!(READ_ONCE(msm_handoff.adopted_crtcs) & crtc_mask))
+		return;
+
+	guard(mutex)(&msm_handoff_mutex);
+	if (!(msm_handoff.adopted_crtcs & crtc_mask))
+		return;
+
+	if (!msm_handoff.kms->funcs->handoff_release(msm_handoff.kms)) {
+		DRM_DEBUG_KMS("the display taken over has not taken its commit yet\n");
+		return;
+	}
+
+	WRITE_ONCE(msm_handoff.adopted_crtcs, 0);
 	msm_handoff.kms = NULL;
 }
 
@@ -278,12 +366,12 @@ void msm_handoff_dp_resume_begin(void)
 		return;
 	}
 
-	mutex_lock(&msm_handoff_lock);
+	mutex_lock(&msm_handoff_mutex);
 }
 
 /* The DisplayPort controller is set up, see msm_handoff_dp_resume_begin() */
 void msm_handoff_dp_resume_end(void)
 {
 	if (msm_handoff_keeps_dp())
-		mutex_unlock(&msm_handoff_lock);
+		mutex_unlock(&msm_handoff_mutex);
 }
