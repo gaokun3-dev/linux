@@ -33,14 +33,23 @@
 
 static void iris_reset_cpu_no_tz(struct iris_core *core)
 {
+	const struct tz_cp_config *cp = core->iris_platform_data->tz_cp_config_data;
 	u32 fw_size = core->fw.mapped_mem_size;
 
 	writel(0, core->reg_base + WRAPPER_FW_START_ADDR);
 	writel(fw_size, core->reg_base + WRAPPER_FW_END_ADDR);
-	writel(0, core->reg_base + WRAPPER_CPA_START_ADDR);
-	writel(fw_size, core->reg_base + WRAPPER_CPA_END_ADDR);
-	writel(fw_size, core->reg_base + WRAPPER_NONPIX_START_ADDR);
-	writel(fw_size, core->reg_base + WRAPPER_NONPIX_END_ADDR);
+	if (cp && core->iris_platform_data->tz_cp_config_data_size) {
+		writel(cp->cp_start, core->reg_base + WRAPPER_CPA_START_ADDR);
+		writel(cp->cp_start + cp->cp_size, core->reg_base + WRAPPER_CPA_END_ADDR);
+		writel(cp->cp_nonpixel_start, core->reg_base + WRAPPER_NONPIX_START_ADDR);
+		writel(cp->cp_nonpixel_start + cp->cp_nonpixel_size,
+		       core->reg_base + WRAPPER_NONPIX_END_ADDR);
+	} else {
+		writel(0, core->reg_base + WRAPPER_CPA_START_ADDR);
+		writel(fw_size, core->reg_base + WRAPPER_CPA_END_ADDR);
+		writel(fw_size, core->reg_base + WRAPPER_NONPIX_START_ADDR);
+		writel(fw_size, core->reg_base + WRAPPER_NONPIX_END_ADDR);
+	}
 
 	/* Bring XTSS out of reset */
 	writel(0, core->reg_base + WRAPPER_TZ_XTSS_SW_RESET);
