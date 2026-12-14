@@ -10,6 +10,7 @@
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/of_irq.h>
 #include <linux/pm_opp.h>
@@ -57,6 +58,7 @@ bool dpu_use_virtual_planes = true;
 module_param(dpu_use_virtual_planes, bool, 0);
 
 static int dpu_kms_hw_init(struct msm_kms *kms);
+static void dpu_kms_handoff_end(struct msm_kms *kms);
 static void _dpu_kms_mmu_destroy(struct dpu_kms *dpu_kms);
 
 #ifdef CONFIG_DEBUG_FS
@@ -914,6 +916,10 @@ static void dpu_kms_destroy(struct msm_kms *kms)
 
 	dpu_kms = to_dpu_kms(kms);
 
+	/* torn down while still keeping the display the firmware left lit */
+	if (msm_handoff.kms == kms)
+		msm_handoff_end();
+
 	_dpu_kms_hw_destroy(dpu_kms);
 
 	msm_kms_destroy(&dpu_kms->base);
@@ -1079,6 +1085,7 @@ static const struct msm_kms_funcs kms_funcs = {
 	.flush_commit    = dpu_kms_flush_commit,
 	.wait_flush      = dpu_kms_wait_flush,
 	.complete_commit = dpu_kms_complete_commit,
+	.handoff_end     = dpu_kms_handoff_end,
 	.enable_vblank   = dpu_kms_enable_vblank,
 	.disable_vblank  = dpu_kms_disable_vblank,
 	.destroy         = dpu_kms_destroy,
@@ -1159,6 +1166,193 @@ static void _dpu_kms_attach_panel_colorspace(struct dpu_kms *dpu_kms)
 	drm_connector_list_iter_end(&iter);
 }
 
+/*
+ * SC8180X has fewer DP controllers than DP PHYs: program which PHY each one
+ * drives.  If any other platform requires the same kind of programming, or if
+ * the INTF <->DP relationship isn't static anymore, this needs to be
+ * configured through the DT.
+ */
+static void dpu_kms_setup_dp_phy_intf(struct dpu_kms *dpu_kms)
+{
+	if (of_device_is_compatible(dpu_kms->pdev->dev.of_node, "qcom,sc8180x-dpu"))
+		dpu_kms->hw_mdp->ops.dp_phy_intf_sel(dpu_kms->hw_mdp, (unsigned int[]){ 1, 2, });
+}
+
+/*
+ * Firmware display handoff, see struct msm_handoff.
+ *
+ * Find the pipeline the firmware left running: DSI interfaces with their
+ * timing engine on, scanning out of the firmware framebuffer.  Register
+ * offsets are those of dpu_hw_intf.c and dpu_hw_sspp.c: the hardware blocks
+ * are not set up yet.
+ */
+static bool dpu_kms_handoff_find(struct dpu_kms *dpu_kms)
+{
+	const struct dpu_mdss_cfg *cat = dpu_kms->catalog;
+	phys_addr_t fb_base;
+	size_t fb_size;
+	int i;
+
+	if (!msm_handoff_fw_fb(&fb_base, &fb_size))
+		return false;
+
+	for (i = 0; i < cat->intf_count; i++) {
+		const struct dpu_intf_cfg *intf = &cat->intf[i];
+		void __iomem *base = dpu_kms->mmio + intf->base;
+		u32 hperiod, vtotal, vend;
+
+		if (!readl_relaxed(base + 0x000))	/* INTF_TIMING_ENGINE_EN */
+			continue;
+
+		if (intf->type != INTF_DSI) {
+			DRM_INFO("firmware display on INTF_%d, which is not DSI\n",
+				 intf->id - INTF_0);
+			dpu_kms->handoff_intf_mask = 0;
+			msm_handoff.line_count = NULL;
+			return false;
+		}
+
+		dpu_kms->handoff_intf_mask |= BIT(intf->id - INTF_0);
+
+		/*
+		 * The first one, the master of a bonded pair, times the IOMMU
+		 * attach: early in its vertical front porch, in the first
+		 * half, so that the framebuffer is mapped well before the
+		 * fetch of the next frame starts, ahead of its active region.
+		 * The line counter runs whether or not the frame and line
+		 * count interrupts are enabled.
+		 */
+		if (msm_handoff.line_count)
+			continue;
+
+		hperiod = readl_relaxed(base + 0x008) >> 16;	/* INTF_HSYNC_CTL */
+		if (!hperiod)
+			continue;
+		vtotal = readl_relaxed(base + 0x00c) / hperiod;	/* INTF_VSYNC_PERIOD_F0 */
+		vend = readl_relaxed(base + 0x024) / hperiod;	/* INTF_DISPLAY_V_END_F0 */
+		if (vtotal < vend + 2 * (16 + 64))
+			continue;
+
+		msm_handoff.line_count = base + 0x0b0;		/* INTF_LINE_COUNT */
+		msm_handoff.blank_start = vend + 16;
+		msm_handoff.blank_end = vend + (vtotal - vend) / 2;
+	}
+
+	if (!dpu_kms->handoff_intf_mask)
+		return false;
+
+	for (i = 0; i < cat->sspp_count; i++) {
+		/* SSPP_SRC0_ADDR */
+		u32 addr = readl_relaxed(dpu_kms->mmio + cat->sspp[i].base + 0x14);
+
+		if (addr && (addr < fb_base || addr >= fb_base + fb_size)) {
+			DRM_INFO("firmware display scans out %#x, outside its framebuffer\n",
+				 addr);
+			dpu_kms->handoff_intf_mask = 0;
+			msm_handoff.line_count = NULL;
+			return false;
+		}
+	}
+
+	if (!msm_handoff.line_count)
+		DRM_INFO("firmware display blanking too short to time the IOMMU attach into\n");
+
+	msm_handoff.fb_base = fb_base;
+	msm_handoff.fb_size = fb_size;
+	return true;
+}
+
+/* Drop what was held for the firmware pipeline, which is stopped. */
+static void dpu_kms_handoff_drop(struct dpu_kms *dpu_kms)
+{
+	struct msm_drm_private *priv = dpu_kms->dev->dev_private;
+	int i;
+
+	msm_kms_handoff_unmap(&dpu_kms->base);
+
+	for (i = 0; i < ARRAY_SIZE(priv->kms->dsi); i++)
+		if (priv->kms->dsi[i])
+			msm_dsi_handoff_release(priv->kms->dsi[i]);
+
+	dpu_kms->handoff_intf_mask = 0;
+	msm_handoff.line_count = NULL;
+	msm_handoff.candidate = false;
+	msm_handoff_release_dpu_clocks();
+}
+
+/*
+ * No pipeline to keep, or the DPU cannot keep it: do the core reset skipped
+ * at probe, before the DPU is set up.  The DPU is powered.
+ */
+static void dpu_kms_handoff_abandon(struct dpu_kms *dpu_kms)
+{
+	msm_mdss_handoff_reset(dpu_kms->pdev->dev.parent);
+	dpu_kms_handoff_drop(dpu_kms);
+}
+
+/*
+ * Keep the firmware pipeline fed until the handoff ends: the DPU powered
+ * (MDSS, its parent, with it), enough memory bandwidth for the firmware
+ * framebuffer, and the DSI links on.  The DPU core clock stays at the rate
+ * dpu_kms_init() set.
+ */
+static void dpu_kms_handoff_hold(struct dpu_kms *dpu_kms)
+{
+	struct msm_drm_private *priv = dpu_kms->dev->dev_private;
+	u64 bw;
+	int i;
+
+	pm_runtime_get_noresume(&dpu_kms->pdev->dev);
+
+	/*
+	 * The whole framebuffer 60 times a second, twice over, in kBps, until
+	 * the DPU runtime-suspends or a CRTC votes its own.
+	 */
+	if (dpu_kms->num_paths) {
+		bw = div_u64((u64)msm_handoff.fb_size * 60 * 2,
+			     1000 * dpu_kms->num_paths);
+		for (i = 0; i < dpu_kms->num_paths; i++)
+			icc_set_bw(dpu_kms->path[i], bw, bw);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(priv->kms->dsi); i++)
+		if (priv->kms->dsi[i])
+			msm_dsi_handoff_hold(priv->kms->dsi[i]);
+
+	msm_handoff_start(&dpu_kms->base);
+	DRM_INFO("keeping the display the firmware left lit\n");
+}
+
+/*
+ * The handoff ends (msm_handoff_end()): stop the firmware's interfaces and
+ * reset the display core, so that everything starts from the state it
+ * expects, then drop what dpu_kms_handoff_hold() held.
+ */
+static void dpu_kms_handoff_end(struct msm_kms *kms)
+{
+	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
+	unsigned long mask = dpu_kms->handoff_intf_mask;
+	int i;
+
+	for_each_set_bit(i, &mask, INTF_MAX - INTF_0) {
+		struct dpu_hw_intf *intf = dpu_rm_get_intf(&dpu_kms->rm, INTF_0 + i);
+
+		if (intf && intf->ops.enable_timing)
+			intf->ops.enable_timing(intf, 0);
+	}
+
+	/* let the last frame end, as dpu_encoder_phys_vid_disable() does */
+	msleep(40);
+
+	msm_mdss_handoff_reset(dpu_kms->pdev->dev.parent);
+	dpu_vbif_init_memtypes(dpu_kms);
+	dpu_kms_setup_dp_phy_intf(dpu_kms);
+
+	dpu_kms_handoff_drop(dpu_kms);
+	pm_runtime_put(&dpu_kms->pdev->dev);
+	DRM_INFO("stopped the display the firmware left lit\n");
+}
+
 static int dpu_kms_hw_init(struct msm_kms *kms)
 {
 	struct dpu_kms *dpu_kms;
@@ -1198,6 +1392,11 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 		goto err_pm_put;
 	}
 
+	/* before _dpu_kms_mmu_init(), which maps the firmware framebuffer */
+	if (msm_handoff_owns(dpu_kms->pdev->dev.parent) &&
+	    !dpu_kms_handoff_find(dpu_kms))
+		dpu_kms_handoff_abandon(dpu_kms);
+
 	/*
 	 * Now we need to read the HW catalog and initialize resources such as
 	 * clocks, regulators, GDSC/MMAGIC, ioremap the register ranges etc
@@ -1207,6 +1406,10 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 		DPU_ERROR("dpu_kms_mmu_init failed: %d\n", rc);
 		goto err_pm_put;
 	}
+
+	/* the pipeline would fault without its framebuffer mapped */
+	if (dpu_kms->handoff_intf_mask && !msm_handoff.mmu)
+		dpu_kms_handoff_abandon(dpu_kms);
 
 	dpu_kms->mdss = qcom_ubwc_config_get_data();
 	if (IS_ERR(dpu_kms->mdss)) {
@@ -1263,15 +1466,7 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 		goto err_pm_put;
 	}
 
-	/*
-	 * We need to program DP <-> PHY relationship only for SC8180X since it
-	 * has fewer DP controllers than DP PHYs.
-	 * If any other platform requires the same kind of programming, or if
-	 * the INTF <->DP relationship isn't static anymore, this needs to be
-	 * configured through the DT.
-	 */
-	if (of_device_is_compatible(dpu_kms->pdev->dev.of_node, "qcom,sc8180x-dpu"))
-		dpu_kms->hw_mdp->ops.dp_phy_intf_sel(dpu_kms->hw_mdp, (unsigned int[]){ 1, 2, });
+	dpu_kms_setup_dp_phy_intf(dpu_kms);
 
 	dpu_kms->hw_intr = dpu_hw_intr_init(dev, dpu_kms->mmio, dpu_kms->catalog);
 	if (IS_ERR(dpu_kms->hw_intr)) {
@@ -1315,11 +1510,16 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 
 	dpu_vbif_init_memtypes(dpu_kms);
 
+	if (dpu_kms->handoff_intf_mask)
+		dpu_kms_handoff_hold(dpu_kms);
+
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
 
 	return 0;
 
 err_pm_put:
+	if (msm_handoff_owns(dpu_kms->pdev->dev.parent))
+		dpu_kms_handoff_abandon(dpu_kms);
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
 error:
 	_dpu_kms_hw_destroy(dpu_kms);
