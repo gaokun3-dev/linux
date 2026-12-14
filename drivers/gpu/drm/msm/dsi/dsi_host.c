@@ -187,6 +187,8 @@ struct msm_dsi_host {
 	bool power_on;
 	bool enabled;
 	bool handoff_held;	/* the link the firmware left on is held */
+	/* the next power on takes it over as it runs, see msm_dsi_host_set_adopt() */
+	bool adopt;
 	int irq;
 
 	/* between msm_dsi_host_retime_begin() and msm_dsi_host_retime_end() */
@@ -822,6 +824,41 @@ bool msm_dsi_host_is_wide_bus_enabled(struct mipi_dsi_host *host)
 					MSM_DSI_6G_VER_MINOR_V2_5_0);
 }
 
+/* DSI_VID_CFG0 for the video mode of the attached device */
+static u32 dsi_vid_cfg0(struct msm_dsi_host *msm_host)
+{
+	u32 flags = msm_host->mode_flags;
+	u32 data = 0;
+
+	if (flags & MIPI_DSI_MODE_VIDEO_HSE)
+		data |= DSI_VID_CFG0_PULSE_MODE_HSA_HE;
+	if (flags & MIPI_DSI_MODE_VIDEO_NO_HFP)
+		data |= DSI_VID_CFG0_HFP_POWER_STOP;
+	if (flags & MIPI_DSI_MODE_VIDEO_NO_HBP)
+		data |= DSI_VID_CFG0_HBP_POWER_STOP;
+	if (flags & MIPI_DSI_MODE_VIDEO_NO_HSA)
+		data |= DSI_VID_CFG0_HSA_POWER_STOP;
+	/* Always set low power stop mode for BLLP
+	 * to let command engine send packets
+	 */
+	data |= DSI_VID_CFG0_EOF_BLLP_POWER_STOP |
+		DSI_VID_CFG0_BLLP_POWER_STOP;
+	data |= DSI_VID_CFG0_TRAFFIC_MODE(dsi_get_traffic_mode(flags));
+	data |= DSI_VID_CFG0_DST_FORMAT(dsi_get_vid_fmt(msm_host->format));
+	data |= DSI_VID_CFG0_VIRT_CHANNEL(msm_host->channel);
+	if (msm_dsi_host_is_wide_bus_enabled(&msm_host->base))
+		data |= DSI_VID_CFG0_DATABUS_WIDEN;
+
+	return data;
+}
+
+/* The DSI_CTRL bits that turn on the controller, its clock and the lanes */
+static u32 dsi_ctrl_lanes(struct msm_dsi_host *msm_host)
+{
+	return DSI_CTRL_CLK_EN |
+	       ((DSI_CTRL_LANE0 << msm_host->lanes) - DSI_CTRL_LANE0);
+}
+
 static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 			struct msm_dsi_phy_shared_timings *phy_shared_timings, struct msm_dsi_phy *phy)
 {
@@ -831,25 +868,7 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 	u32 data = 0, lane_ctrl = 0;
 
 	if (flags & MIPI_DSI_MODE_VIDEO) {
-		if (flags & MIPI_DSI_MODE_VIDEO_HSE)
-			data |= DSI_VID_CFG0_PULSE_MODE_HSA_HE;
-		if (flags & MIPI_DSI_MODE_VIDEO_NO_HFP)
-			data |= DSI_VID_CFG0_HFP_POWER_STOP;
-		if (flags & MIPI_DSI_MODE_VIDEO_NO_HBP)
-			data |= DSI_VID_CFG0_HBP_POWER_STOP;
-		if (flags & MIPI_DSI_MODE_VIDEO_NO_HSA)
-			data |= DSI_VID_CFG0_HSA_POWER_STOP;
-		/* Always set low power stop mode for BLLP
-		 * to let command engine send packets
-		 */
-		data |= DSI_VID_CFG0_EOF_BLLP_POWER_STOP |
-			DSI_VID_CFG0_BLLP_POWER_STOP;
-		data |= DSI_VID_CFG0_TRAFFIC_MODE(dsi_get_traffic_mode(flags));
-		data |= DSI_VID_CFG0_DST_FORMAT(dsi_get_vid_fmt(mipi_fmt));
-		data |= DSI_VID_CFG0_VIRT_CHANNEL(msm_host->channel);
-		if (msm_dsi_host_is_wide_bus_enabled(&msm_host->base))
-			data |= DSI_VID_CFG0_DATABUS_WIDEN;
-		dsi_write(msm_host, REG_DSI_VID_CFG0, data);
+		dsi_write(msm_host, REG_DSI_VID_CFG0, dsi_vid_cfg0(msm_host));
 
 		/* Do not swap RGB colors */
 		data = DSI_VID_CFG1_RGB_SWAP(SWAP_RGB);
@@ -917,10 +936,8 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 
 	dsi_write(msm_host, REG_DSI_CLK_CTRL, DSI_CLK_CTRL_ENABLE_CLKS);
 
-	data = DSI_CTRL_CLK_EN;
-
 	DBG("lane number=%d", msm_host->lanes);
-	data |= ((DSI_CTRL_LANE0 << msm_host->lanes) - DSI_CTRL_LANE0);
+	data = dsi_ctrl_lanes(msm_host);
 
 	dsi_write(msm_host, REG_DSI_LANE_SWAP_CTRL,
 		  DSI_LANE_SWAP_CTRL_DLN_SWAP_SEL(msm_host->dlane_swap));
@@ -937,16 +954,26 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 
 	data |= DSI_CTRL_ENABLE;
 
-	dsi_write(msm_host, REG_DSI_CTRL, data);
+	/*
+	 * A link taken over as it runs keeps its control register: rewriting
+	 * it would stop the video engine until msm_dsi_host_enable().
+	 */
+	if (!msm_host->adopt)
+		dsi_write(msm_host, REG_DSI_CTRL, data);
 
 	if (msm_host->cphy_mode)
 		dsi_write(msm_host, REG_DSI_CPHY_MODE_CTRL, BIT(0));
 }
 
-static void dsi_update_dsc_timing(struct msm_dsi_host *msm_host, bool is_cmd_mode)
+/*
+ * The compression mode control word for the DSC parameters: of
+ * DSI_VIDEO_COMPRESSION_MODE_CTRL, or of the low half of
+ * DSI_COMMAND_COMPRESSION_MODE_CTRL
+ */
+static u32 dsi_dsc_ctrl(struct msm_dsi_host *msm_host, bool is_cmd_mode)
 {
 	struct drm_dsc_config *dsc = msm_host->dsc;
-	u32 reg, reg_ctrl, reg_ctrl2;
+	u32 reg;
 	u32 slice_per_intf, total_bytes_per_intf;
 	u32 pkt_per_line;
 	u32 eol_byte_num;
@@ -980,6 +1007,18 @@ static void dsi_update_dsc_timing(struct msm_dsi_host *msm_host, bool is_cmd_mod
 	reg |= DSI_VIDEO_COMPRESSION_MODE_CTRL_EOL_BYTE_NUM(eol_byte_num);
 	reg |= DSI_VIDEO_COMPRESSION_MODE_CTRL_EN;
 
+	if (!is_cmd_mode)
+		reg |= DSI_VIDEO_COMPRESSION_MODE_CTRL_WC(bytes_per_pkt);
+
+	return reg;
+}
+
+static void dsi_update_dsc_timing(struct msm_dsi_host *msm_host, bool is_cmd_mode)
+{
+	struct drm_dsc_config *dsc = msm_host->dsc;
+	u32 reg = dsi_dsc_ctrl(msm_host, is_cmd_mode);
+	u32 reg_ctrl, reg_ctrl2;
+
 	if (is_cmd_mode) {
 		reg_ctrl = dsi_read(msm_host, REG_DSI_COMMAND_COMPRESSION_MODE_CTRL);
 		reg_ctrl2 = dsi_read(msm_host, REG_DSI_COMMAND_COMPRESSION_MODE_CTRL2);
@@ -993,29 +1032,40 @@ static void dsi_update_dsc_timing(struct msm_dsi_host *msm_host, bool is_cmd_mod
 		dsi_write(msm_host, REG_DSI_COMMAND_COMPRESSION_MODE_CTRL, reg_ctrl);
 		dsi_write(msm_host, REG_DSI_COMMAND_COMPRESSION_MODE_CTRL2, reg_ctrl2);
 	} else {
-		reg |= DSI_VIDEO_COMPRESSION_MODE_CTRL_WC(bytes_per_pkt);
 		dsi_write(msm_host, REG_DSI_VIDEO_COMPRESSION_MODE_CTRL, reg);
 	}
 }
 
-static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
-{
-	struct drm_display_mode *mode = msm_host->mode;
-	u32 hs_start = 0, vs_start = 0; /* take sync start as 0 */
-	u32 h_total = mode->htotal;
-	u32 v_total = mode->vtotal;
-	u32 hs_end = mode->hsync_end - mode->hsync_start;
-	u32 vs_end = mode->vsync_end - mode->vsync_start;
-	u32 ha_start = h_total - mode->hsync_start;
-	u32 ha_end = ha_start + mode->hdisplay;
-	u32 va_start = v_total - mode->vsync_start;
-	u32 va_end = va_start + mode->vdisplay;
-	u32 hdisplay = mode->hdisplay;
-	u32 wc;
-	int ret;
-	bool wide_bus_enabled = msm_dsi_host_is_wide_bus_enabled(&msm_host->base);
+/* The timing of a mode on one link, as dsi_timing_setup() programs it */
+struct dsi_timing {
+	u32 h_total, v_total;
+	u32 hs_end, vs_end;	/* from the sync start, which is 0 */
+	u32 ha_start, ha_end;
+	u32 va_start, va_end;
+	u32 hdisplay;
+};
 
-	DBG("");
+/*
+ * The timing of @mode on one link, each of two bonded links taking half the
+ * width.  With DSC, also computes the DSC parameters for @mode, which the
+ * panel and the DPU use, and shortens the active width to the compressed one.
+ */
+static int dsi_timing_compute(struct msm_dsi_host *msm_host,
+			      const struct drm_display_mode *mode,
+			      bool is_bonded_dsi, struct dsi_timing *t)
+{
+	bool wide_bus_enabled = msm_dsi_host_is_wide_bus_enabled(&msm_host->base);
+	int ret;
+
+	t->h_total = mode->htotal;
+	t->v_total = mode->vtotal;
+	t->hs_end = mode->hsync_end - mode->hsync_start;
+	t->vs_end = mode->vsync_end - mode->vsync_start;
+	t->ha_start = t->h_total - mode->hsync_start;
+	t->ha_end = t->ha_start + mode->hdisplay;
+	t->va_start = t->v_total - mode->vsync_start;
+	t->va_end = t->va_start + mode->vdisplay;
+	t->hdisplay = mode->hdisplay;
 
 	/*
 	 * For bonded DSI mode, the current DRM mode has
@@ -1025,11 +1075,11 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 	 * Adjust the DSI host timing values accordingly.
 	 */
 	if (is_bonded_dsi) {
-		h_total /= 2;
-		hs_end /= 2;
-		ha_start /= 2;
-		ha_end /= 2;
-		hdisplay /= 2;
+		t->h_total /= 2;
+		t->hs_end /= 2;
+		t->ha_start /= 2;
+		t->ha_end /= 2;
+		t->hdisplay /= 2;
 	}
 
 	if (msm_host->dsc) {
@@ -1037,10 +1087,10 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 		u32 bits_per_pclk;
 
 		/* update dsc params with timing params */
-		if (!dsc || !mode->hdisplay || !mode->vdisplay) {
+		if (!mode->hdisplay || !mode->vdisplay) {
 			pr_err("DSI: invalid input: pic_width: %d pic_height: %d\n",
 			       mode->hdisplay, mode->vdisplay);
-			return;
+			return -EINVAL;
 		}
 
 		dsc->pic_width = mode->hdisplay;
@@ -1052,7 +1102,7 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 		 */
 		ret = dsi_populate_dsc_params(msm_host, dsc);
 		if (ret)
-			return;
+			return ret;
 
 		/*
 		 * DPU sends 3 bytes per pclk cycle to DSI. If widebus is
@@ -1070,7 +1120,7 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 		 * dsi_adjust_pclk_for_compression(). For CMD mode they are
 		 * unused anyway.
 		 */
-		h_total -= hdisplay;
+		t->h_total -= t->hdisplay;
 		if (wide_bus_enabled) {
 			if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)
 				bits_per_pclk = dsc->bits_per_component * 3;
@@ -1080,40 +1130,56 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 			bits_per_pclk = 24;
 		}
 
-		hdisplay = DIV_ROUND_UP(msm_dsc_get_bytes_per_line(msm_host->dsc) * 8, bits_per_pclk);
+		t->hdisplay = DIV_ROUND_UP(msm_dsc_get_bytes_per_line(msm_host->dsc) * 8,
+					   bits_per_pclk);
 
-		h_total += hdisplay;
-		ha_end = ha_start + hdisplay;
+		t->h_total += t->hdisplay;
+		t->ha_end = t->ha_start + t->hdisplay;
 	}
+
+	return 0;
+}
+
+static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+{
+	struct drm_display_mode *mode = msm_host->mode;
+	u32 hs_start = 0, vs_start = 0; /* take sync start as 0 */
+	struct dsi_timing t;
+	u32 wc;
+
+	DBG("");
+
+	if (dsi_timing_compute(msm_host, mode, is_bonded_dsi, &t))
+		return;
 
 	if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) {
 		if (msm_host->dsc)
 			dsi_update_dsc_timing(msm_host, false);
 
 		dsi_write(msm_host, REG_DSI_ACTIVE_H,
-			DSI_ACTIVE_H_START(ha_start) |
-			DSI_ACTIVE_H_END(ha_end));
+			DSI_ACTIVE_H_START(t.ha_start) |
+			DSI_ACTIVE_H_END(t.ha_end));
 		dsi_write(msm_host, REG_DSI_ACTIVE_V,
-			DSI_ACTIVE_V_START(va_start) |
-			DSI_ACTIVE_V_END(va_end));
+			DSI_ACTIVE_V_START(t.va_start) |
+			DSI_ACTIVE_V_END(t.va_end));
 		dsi_write(msm_host, REG_DSI_TOTAL,
-			DSI_TOTAL_H_TOTAL(h_total - 1) |
-			DSI_TOTAL_V_TOTAL(v_total - 1));
+			DSI_TOTAL_H_TOTAL(t.h_total - 1) |
+			DSI_TOTAL_V_TOTAL(t.v_total - 1));
 
 		dsi_write(msm_host, REG_DSI_ACTIVE_HSYNC,
 			DSI_ACTIVE_HSYNC_START(hs_start) |
-			DSI_ACTIVE_HSYNC_END(hs_end));
+			DSI_ACTIVE_HSYNC_END(t.hs_end));
 		dsi_write(msm_host, REG_DSI_ACTIVE_VSYNC_HPOS, 0);
 		dsi_write(msm_host, REG_DSI_ACTIVE_VSYNC_VPOS,
 			DSI_ACTIVE_VSYNC_VPOS_START(vs_start) |
-			DSI_ACTIVE_VSYNC_VPOS_END(vs_end));
+			DSI_ACTIVE_VSYNC_VPOS_END(t.vs_end));
 	} else {		/* command mode */
 		if (msm_host->dsc)
 			dsi_update_dsc_timing(msm_host, true);
 
 		/* image data and 1 byte write_memory_start cmd */
 		if (!msm_host->dsc)
-			wc = hdisplay * mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8 + 1;
+			wc = t.hdisplay * mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8 + 1;
 		else
 			/*
 			 * When DSC is enabled, WC = slice_chunk_size * slice_per_pkt + 1.
@@ -1128,7 +1194,7 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 					MIPI_DSI_DCS_LONG_WRITE));
 
 		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM0_TOTAL,
-			DSI_CMD_MDP_STREAM0_TOTAL_H_TOTAL(hdisplay) |
+			DSI_CMD_MDP_STREAM0_TOTAL_H_TOTAL(t.hdisplay) |
 			DSI_CMD_MDP_STREAM0_TOTAL_V_TOTAL(mode->vdisplay));
 	}
 }
@@ -1671,6 +1737,26 @@ static void dsi_clk_status(struct msm_dsi_host *msm_host)
 		dsi_write(msm_host, REG_DSI_CLK_STATUS, status);
 		msm_host->err_work_state |= DSI_ERR_STATE_PLL_UNLOCKED;
 	}
+}
+
+/*
+ * Clear what a link taken over as it runs raised before it was ours, which the
+ * error interrupt would otherwise report, and act on, as soon as it is on.
+ */
+static void dsi_clear_err_status(struct msm_dsi_host *msm_host)
+{
+	dsi_clk_status(msm_host);
+	dsi_fifo_status(msm_host);
+	dsi_ack_err_status(msm_host);
+	dsi_timeout_status(msm_host);
+	dsi_status(msm_host);
+	dsi_dln0_phy_err(msm_host);
+
+	if (msm_host->err_work_state)
+		DRM_DEV_INFO(&msm_host->pdev->dev,
+			     "cleared error state %#x of the link taken over\n",
+			     msm_host->err_work_state);
+	msm_host->err_work_state = 0;
 }
 
 static void dsi_error(struct msm_dsi_host *msm_host)
@@ -2551,6 +2637,153 @@ void msm_dsi_host_handoff_release(struct mipi_dsi_host *host)
 	msm_host->handoff_held = false;
 }
 
+/* Link clock rates within 0.1% of each other count as the same */
+static bool dsi_rate_close(unsigned long rate, unsigned long want)
+{
+	return abs_diff(rate, want) <= want / 1000;
+}
+
+/**
+ * msm_dsi_host_check_adopt() - whether the link the firmware left running
+ *	runs a mode, so that it can be taken over as it runs
+ * @host: DSI host, holding the link the firmware left on
+ * @mode: mode, the adjusted one
+ * @is_bonded_dsi: whether the host is one of two bonded ones
+ * @msg: buffer for what differs, or on success for the link clock rates
+ * @len: size of @msg
+ *
+ * Compares what msm_dsi_host_power_on() would program for @mode with what the
+ * hardware runs: the video mode timing but for the vertical total, which the
+ * DPU changes in step with its own frame length, see msm_dsi_retime_begin();
+ * the compression, the video mode configuration and the lanes; and the link
+ * clock rates. The firmware computes the link rate on its own and its PLL may
+ * run a few ppm off the rate computed here (36 ppm on the MateBook E Go):
+ * rates within 0.1% count as the same, and the link keeps the firmware's.
+ *
+ * Like power on, this computes the DSC parameters for @mode, which the DPU
+ * needs for its own comparison.
+ *
+ * Return: 0 if the link runs @mode, an error otherwise.
+ */
+int msm_dsi_host_check_adopt(struct mipi_dsi_host *host,
+			     const struct drm_display_mode *mode,
+			     bool is_bonded_dsi, char *msg, size_t len)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	unsigned long pclk, byte, hw_pclk, hw_byte;
+	struct dsi_timing t;
+	unsigned int i;
+	int ret;
+
+	if (!msm_host->handoff_held) {
+		snprintf(msg, len, "DSI%d does not hold the link", msm_host->id);
+		return -ENODEV;
+	}
+
+	/* the link clocks are set as dsi_link_clk_set_rate_6g() does */
+	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) || msm_host->cphy_mode ||
+	    cfg_hnd->ops->link_clk_set_rate != dsi_link_clk_set_rate_6g) {
+		snprintf(msg, len, "DSI%d is no 6G host in video mode", msm_host->id);
+		return -EOPNOTSUPP;
+	}
+
+	ret = dsi_timing_compute(msm_host, mode, is_bonded_dsi, &t);
+	if (ret) {
+		snprintf(msg, len, "DSI%d cannot compute the timing: %d",
+			 msm_host->id, ret);
+		return ret;
+	}
+
+	const struct {
+		const char *name;
+		u32 reg, mask, want;
+	} chk[] = {
+		{ "ACTIVE_H", REG_DSI_ACTIVE_H, ~0,
+		  DSI_ACTIVE_H_START(t.ha_start) | DSI_ACTIVE_H_END(t.ha_end) },
+		{ "ACTIVE_V", REG_DSI_ACTIVE_V, ~0,
+		  DSI_ACTIVE_V_START(t.va_start) | DSI_ACTIVE_V_END(t.va_end) },
+		{ "TOTAL", REG_DSI_TOTAL, DSI_TOTAL_H_TOTAL__MASK,
+		  DSI_TOTAL_H_TOTAL(t.h_total - 1) },
+		{ "ACTIVE_HSYNC", REG_DSI_ACTIVE_HSYNC, ~0,
+		  DSI_ACTIVE_HSYNC_START(0) | DSI_ACTIVE_HSYNC_END(t.hs_end) },
+		{ "ACTIVE_VSYNC_HPOS", REG_DSI_ACTIVE_VSYNC_HPOS, ~0, 0 },
+		{ "ACTIVE_VSYNC_VPOS", REG_DSI_ACTIVE_VSYNC_VPOS, ~0,
+		  DSI_ACTIVE_VSYNC_VPOS_START(0) | DSI_ACTIVE_VSYNC_VPOS_END(t.vs_end) },
+		{ "VIDEO_COMPRESSION_MODE_CTRL", REG_DSI_VIDEO_COMPRESSION_MODE_CTRL,
+		  msm_host->dsc ? ~0 : DSI_VIDEO_COMPRESSION_MODE_CTRL_EN,
+		  msm_host->dsc ? dsi_dsc_ctrl(msm_host, false) : 0 },
+		{ "VID_CFG0", REG_DSI_VID_CFG0, ~0, dsi_vid_cfg0(msm_host) },
+		{ "LANE_SWAP_CTRL", REG_DSI_LANE_SWAP_CTRL,
+		  DSI_LANE_SWAP_CTRL_DLN_SWAP_SEL__MASK,
+		  DSI_LANE_SWAP_CTRL_DLN_SWAP_SEL(msm_host->dlane_swap) },
+		{ "CTRL", REG_DSI_CTRL,
+		  DSI_CTRL_ENABLE | DSI_CTRL_VID_MODE_EN | dsi_ctrl_lanes(msm_host),
+		  DSI_CTRL_ENABLE | DSI_CTRL_VID_MODE_EN | dsi_ctrl_lanes(msm_host) },
+	};
+
+	for (i = 0; i < ARRAY_SIZE(chk); i++) {
+		u32 hw = dsi_read(msm_host, chk[i].reg) & chk[i].mask;
+
+		if (hw != (chk[i].want & chk[i].mask)) {
+			snprintf(msg, len, "DSI%d %s is %#x, the mode needs %#x",
+				 msm_host->id, chk[i].name, hw,
+				 chk[i].want & chk[i].mask);
+			return -EINVAL;
+		}
+	}
+
+	pclk = dsi_get_pclk_rate(mode, msm_host->dsc, is_bonded_dsi);
+	byte = dsi_byte_clk_get_rate(host, is_bonded_dsi, mode);
+	hw_pclk = clk_get_rate(msm_host->pixel_clk);
+	hw_byte = clk_get_rate(msm_host->byte_clk);
+	snprintf(msg, len, "DSI%d byte clock %lu Hz, pixel clock %lu Hz, mode %lu, %lu Hz",
+		 msm_host->id, hw_byte, hw_pclk, byte, pclk);
+	if (!dsi_rate_close(hw_byte, byte) || !dsi_rate_close(hw_pclk, pclk))
+		return -EINVAL;
+
+	return 0;
+}
+
+/**
+ * msm_dsi_host_set_adopt() - take over the link the firmware left running at
+ *	the next power on, as it runs
+ * @host: DSI host, whose link msm_dsi_host_check_adopt() accepted
+ *
+ * The next msm_dsi_host_power_on() takes the supplies, runtime PM and link
+ * clocks held for the link as its own and leaves out every step that would
+ * stop or reprogram the link: setting the link clock rates, the timing, the
+ * soft reset and the control register.  It tells the peripheral before that
+ * prepares, see mipi_dsi_host.firmware_display_adopted.
+ */
+void msm_dsi_host_set_adopt(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	msm_host->adopt = true;
+}
+
+/*
+ * The performance state the link clock needs, voted through the OPP table as
+ * dsi_link_clk_set_rate_6g() does, without changing the clock: ask for the
+ * rate it runs at, if the clock would keep it.
+ */
+static void dsi_adopt_opp_vote(struct msm_dsi_host *msm_host)
+{
+	unsigned long rate = clk_get_rate(msm_host->byte_clk);
+	int ret;
+
+	if (clk_round_rate(msm_host->byte_clk, rate) != rate) {
+		DRM_DEV_INFO(&msm_host->pdev->dev,
+			     "byte clock %lu Hz would change, no OPP vote\n", rate);
+		return;
+	}
+
+	ret = dev_pm_opp_set_rate(&msm_host->pdev->dev, rate);
+	if (ret)
+		DRM_DEV_ERROR(&msm_host->pdev->dev, "OPP vote failed: %d\n", ret);
+}
+
 int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 			struct msm_dsi_phy_shared_timings *phy_shared_timings,
 			bool is_bonded_dsi, struct msm_dsi_phy *phy)
@@ -2562,29 +2795,44 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	mutex_lock(&msm_host->dev_mutex);
 	if (msm_host->power_on) {
 		DBG("dsi host already on");
+		msm_host->adopt = false;
 		goto unlock_ret;
 	}
+
+	/* without the references to take over, start the link from scratch */
+	if (!msm_host->handoff_held)
+		msm_host->adopt = false;
 
 	msm_host->byte_intf_clk_div_2 = phy_shared_timings->byte_intf_clk_div_2;
 
 	msm_dsi_sfpb_config(msm_host, true);
 
-	ret = regulator_bulk_enable(msm_host->cfg_hnd->cfg->num_regulators,
-				    msm_host->supplies);
-	if (ret) {
-		pr_err("%s:Failed to enable vregs.ret=%d\n",
-			__func__, ret);
-		goto unlock_ret;
-	}
+	if (msm_host->adopt) {
+		/*
+		 * The supplies, runtime PM and link clocks held for the link
+		 * the firmware left running become those of this power on,
+		 * and the link keeps its clock rates.
+		 */
+		msm_host->handoff_held = false;
+		dsi_adopt_opp_vote(msm_host);
+	} else {
+		ret = regulator_bulk_enable(msm_host->cfg_hnd->cfg->num_regulators,
+					    msm_host->supplies);
+		if (ret) {
+			pr_err("%s:Failed to enable vregs.ret=%d\n",
+			       __func__, ret);
+			goto unlock_ret;
+		}
 
-	pm_runtime_get_sync(&msm_host->pdev->dev);
-	ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
-	if (!ret)
-		ret = cfg_hnd->ops->link_clk_enable(msm_host);
-	if (ret) {
-		pr_err("%s: failed to enable link clocks. ret=%d\n",
-		       __func__, ret);
-		goto fail_disable_reg;
+		pm_runtime_get_sync(&msm_host->pdev->dev);
+		ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
+		if (!ret)
+			ret = cfg_hnd->ops->link_clk_enable(msm_host);
+		if (ret) {
+			pr_err("%s: failed to enable link clocks. ret=%d\n",
+			       __func__, ret);
+			goto fail_disable_reg;
+		}
 	}
 
 	ret = pinctrl_pm_select_default_state(&msm_host->pdev->dev);
@@ -2594,9 +2842,23 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 		goto fail_disable_clk;
 	}
 
-	dsi_timing_setup(msm_host, is_bonded_dsi);
-	dsi_sw_reset(msm_host);
+	/*
+	 * A link taken over runs the timing already, but for the vertical
+	 * total, which the DPU changes in step with its own frame length. Its
+	 * DSC parameters were computed by msm_dsi_host_check_adopt().
+	 */
+	if (!msm_host->adopt) {
+		dsi_timing_setup(msm_host, is_bonded_dsi);
+		dsi_sw_reset(msm_host);
+	} else {
+		dsi_clear_err_status(msm_host);
+	}
 	dsi_ctrl_enable(msm_host, phy_shared_timings, phy);
+
+	if (msm_host->adopt) {
+		msm_host->base.firmware_display_adopted = true;
+		msm_host->adopt = false;
+	}
 
 	msm_host->power_on = true;
 	mutex_unlock(&msm_host->dev_mutex);
@@ -2610,6 +2872,7 @@ fail_disable_reg:
 	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
 			       msm_host->supplies);
 unlock_ret:
+	msm_host->adopt = false;
 	mutex_unlock(&msm_host->dev_mutex);
 	return ret;
 }
@@ -2639,6 +2902,7 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 
 	DBG("-");
 
+	msm_host->base.firmware_display_adopted = false;
 	msm_host->power_on = false;
 
 unlock_ret:
