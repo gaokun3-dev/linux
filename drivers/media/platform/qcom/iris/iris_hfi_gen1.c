@@ -161,6 +161,20 @@ static const struct platform_inst_fw_cap inst_fw_cap_sm8250_enc[] = {
 			CAP_FLAG_DYNAMIC_ALLOWED,
 		.set = iris_set_bitrate_gen1,
 	},
+	/*
+	 * Offered for the clients that set it, never sent: the encoder
+	 * property handler of the SC8280XP firmware rejects
+	 * HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE as unsupported and fails the
+	 * session. The peak is left to the firmware's own rate control.
+	 */
+	{
+		.cap_id = BITRATE_PEAK,
+		.min = BITRATE_MIN,
+		.max = BITRATE_MAX,
+		.step_or_mask = BITRATE_STEP,
+		.value = BITRATE_DEFAULT,
+		.flags = CAP_FLAG_DYNAMIC_ALLOWED,
+	},
 	{
 		.cap_id = BITRATE_MODE,
 		.min = V4L2_MPEG_VIDEO_BITRATE_MODE_VBR,
