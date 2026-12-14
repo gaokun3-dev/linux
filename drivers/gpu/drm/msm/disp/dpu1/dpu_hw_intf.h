@@ -44,6 +44,21 @@ struct dpu_hw_intf_prog_fetch {
 	u32 fetch_start;
 };
 
+/**
+ * struct dpu_hw_intf_vtotal - registers of a timing engine that change with
+ *	the vertical front porch alone
+ * @hsync_period:	line length, in pixel clocks (INTF_HSYNC_CTL); left as it
+ *			is by setup_vtotal
+ * @vsync_period:	frame length, in pixel clocks (INTF_VSYNC_PERIOD_F0)
+ * @fetch:		programmable fetch (INTF_PROG_FETCH_START); setup_vtotal
+ *			writes its start if it is on, and leaves it on or off
+ */
+struct dpu_hw_intf_vtotal {
+	u32 hsync_period;
+	u32 vsync_period;
+	struct dpu_hw_intf_prog_fetch fetch;
+};
+
 struct dpu_hw_intf_status {
 	u8 is_en;		/* interface timing engine is enabled or not */
 	u8 is_prog_fetch_en;	/* interface prog fetch counter is enabled or not */
@@ -76,6 +91,12 @@ struct dpu_hw_intf_cmd_mode_cfg {
  * @vsync_sel:                  Select vsync signal for tear-effect configuration
  * @disable_autorefresh:        Disable autorefresh if enabled
  * @program_intf_cmd_cfg:       Program the DPU to interface datapath for command mode
+ * @get_vtotal:                 Read the line and frame length and the programmable
+ *                              fetch the timing engine is set up with
+ * @setup_vtotal:               Change the frame length and the programmable fetch
+ *                              start of a timing engine, and nothing else. On a
+ *                              running engine, they take effect at the frame
+ *                              boundary after the CTL flushes the interface.
  */
 struct dpu_hw_intf_ops {
 	void (*setup_timing_gen)(struct dpu_hw_intf *intf,
@@ -112,6 +133,12 @@ struct dpu_hw_intf_ops {
 
 	void (*program_intf_cmd_cfg)(struct dpu_hw_intf *intf,
 				     struct dpu_hw_intf_cmd_mode_cfg *cmd_mode_cfg);
+
+	void (*get_vtotal)(struct dpu_hw_intf *intf,
+			   struct dpu_hw_intf_vtotal *vtotal);
+
+	void (*setup_vtotal)(struct dpu_hw_intf *intf,
+			     const struct dpu_hw_intf_vtotal *vtotal);
 };
 
 struct dpu_hw_intf {
