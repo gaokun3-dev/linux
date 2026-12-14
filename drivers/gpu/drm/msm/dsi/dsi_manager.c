@@ -4,6 +4,7 @@
  */
 
 #include "drm/drm_bridge_connector.h"
+#include <drm/drm_panel.h>
 
 #include "msm_kms.h"
 #include "dsi.h"
@@ -603,6 +604,144 @@ void msm_dsi_manager_unregister(struct msm_dsi *msm_dsi)
 
 	if (msm_dsi->id >= 0)
 		msm_dsim->dsi[msm_dsi->id] = NULL;
+}
+
+/*
+ * The hosts a change of the vertical front porch of a running display retimes:
+ * that of @msm_dsi, and with bonded DSI that of the slave link too, which is
+ * listed first.
+ */
+static int dsi_mgr_retime_hosts(struct msm_dsi *msm_dsi,
+				struct mipi_dsi_host *hosts[DSI_MAX])
+{
+	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(msm_dsi->id);
+	int n = 0;
+
+	if (IS_BONDED_DSI()) {
+		if (!IS_MASTER_DSI_LINK(msm_dsi->id) || !other_dsi)
+			return 0;
+		hosts[n++] = other_dsi->host;
+	}
+	hosts[n++] = msm_dsi->host;
+
+	return n;
+}
+
+/**
+ * msm_dsi_check_retime() - whether a running video mode display can take a new
+ *	mode without being powered off and on again
+ * @msm_dsi: DSI of the display, the master link with bonded DSI
+ * @old_mode: mode the display runs
+ * @new_mode: new mode, which differs from @old_mode in the vertical front
+ *	porch alone
+ *
+ * Only for a panel right after the DSI: a bridge in between programs its own
+ * timing when it is enabled, which a change without a modeset skips. Checks
+ * the hosts of both links with bonded DSI, see msm_dsi_host_check_retime().
+ *
+ * Return: 0 if the hosts can take @new_mode with msm_dsi_retime_begin(), an
+ * error otherwise.
+ */
+int msm_dsi_check_retime(struct msm_dsi *msm_dsi,
+			 const struct drm_display_mode *old_mode,
+			 const struct drm_display_mode *new_mode)
+{
+	struct mipi_dsi_host *hosts[DSI_MAX];
+	int i, n, ret;
+
+	if (!msm_dsi->next_bridge || !drm_bridge_is_panel(msm_dsi->next_bridge))
+		return -EOPNOTSUPP;
+
+	n = dsi_mgr_retime_hosts(msm_dsi, hosts);
+	if (!n)
+		return -EINVAL;
+
+	for (i = 0; i < n; i++) {
+		ret = msm_dsi_host_check_retime(hosts[i], old_mode, new_mode);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/**
+ * msm_dsi_retime_begin() - prepare to change the vertical total of a running
+ *	video mode display
+ * @msm_dsi: DSI of the display, the master link with bonded DSI
+ * @mode: new mode, accepted by msm_dsi_check_retime()
+ *
+ * Holds off DCS commands on the hosts of both links until
+ * msm_dsi_retime_end(). Sleeps. Called from the commit that applies @mode,
+ * which holds off the commits that power the display on or off.
+ *
+ * Return: 0, or an error, in which case nothing is held.
+ */
+int msm_dsi_retime_begin(struct msm_dsi *msm_dsi,
+			 const struct drm_display_mode *mode)
+{
+	struct mipi_dsi_host *hosts[DSI_MAX];
+	int i, n, ret;
+
+	n = dsi_mgr_retime_hosts(msm_dsi, hosts);
+	if (!n)
+		return -EINVAL;
+
+	for (i = 0; i < n; i++) {
+		ret = msm_dsi_host_retime_begin(hosts[i], mode, i);
+		if (ret) {
+			while (i--)
+				msm_dsi_host_retime_end(hosts[i], false);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * msm_dsi_retime_commit() - change the vertical total of a running video mode
+ *	display
+ * @msm_dsi: DSI of the display, between msm_dsi_retime_begin() and
+ *	msm_dsi_retime_end()
+ *
+ * Writes the slave link first with bonded DSI. The new vertical total takes
+ * effect at once: the caller times this into the active area of a frame of
+ * its interfaces, with interrupts off.
+ *
+ * Return: whether the registers read back as written.
+ */
+bool msm_dsi_retime_commit(struct msm_dsi *msm_dsi)
+{
+	struct mipi_dsi_host *hosts[DSI_MAX];
+	bool ok = true;
+	int i, n;
+
+	n = dsi_mgr_retime_hosts(msm_dsi, hosts);
+	for (i = 0; i < n; i++)
+		if (!msm_dsi_host_retime_commit(hosts[i]))
+			ok = false;
+
+	return ok;
+}
+
+/**
+ * msm_dsi_retime_end() - finish a change of the vertical total
+ * @msm_dsi: DSI of the display, after msm_dsi_retime_begin()
+ * @done: whether the hosts take @mode: written with msm_dsi_retime_commit(),
+ *	or left to the next power on
+ *
+ * Once done, the hosts keep the new mode for the next time they are powered
+ * on. Lets DCS commands through again.
+ */
+void msm_dsi_retime_end(struct msm_dsi *msm_dsi, bool done)
+{
+	struct mipi_dsi_host *hosts[DSI_MAX];
+	int n;
+
+	n = dsi_mgr_retime_hosts(msm_dsi, hosts);
+	while (n--)
+		msm_dsi_host_retime_end(hosts[n], done);
 }
 
 bool msm_dsi_is_bonded_dsi(struct msm_dsi *msm_dsi)
