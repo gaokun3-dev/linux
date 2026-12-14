@@ -5,6 +5,8 @@
  */
 
 #include <drm/drm_atomic_uapi.h>
+#include <drm/drm_blend.h>
+#include <drm/drm_self_refresh_helper.h>
 #include <drm/drm_vblank.h>
 
 #include "msm_atomic_trace.h"
@@ -192,7 +194,39 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 	if (ret)
 		return ret;
 
-	return drm_atomic_helper_check(dev, state);
+	if (!kms || !kms->funcs || !kms->funcs->check_fastset)
+		return drm_atomic_helper_check(dev, state);
+
+	/*
+	 * drm_atomic_helper_check(), with a stop after the modeset checks for
+	 * the KMS to take mode changes without a modeset where it can, before
+	 * the CRTCs and planes are checked: they reassign resources on a
+	 * modeset.
+	 */
+	ret = drm_atomic_helper_check_modeset(dev, state);
+	if (ret)
+		return ret;
+
+	ret = kms->funcs->check_fastset(kms, state);
+	if (ret)
+		return ret;
+
+	if (dev->mode_config.normalize_zpos) {
+		ret = drm_atomic_normalize_zpos(dev, state);
+		if (ret)
+			return ret;
+	}
+
+	ret = drm_atomic_helper_check_planes(dev, state);
+	if (ret)
+		return ret;
+
+	if (state->legacy_cursor_update)
+		state->async_update = !drm_atomic_helper_async_check(dev, state);
+
+	drm_self_refresh_helper_alter_state(state);
+
+	return 0;
 }
 
 void msm_atomic_commit_tail(struct drm_atomic_commit *state)
