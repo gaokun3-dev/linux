@@ -755,7 +755,14 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
  */
 void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 {
+	struct drm_encoder *encoder;
+
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
+
+	/* the flush of a frame length change has been taken */
+	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask)
+		dpu_encoder_retime_finish(encoder);
+
 	dpu_core_perf_crtc_update(crtc, 0);
 	_dpu_crtc_complete_flip(crtc);
 }
@@ -1011,6 +1018,7 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 {
 	struct dpu_crtc *dpu_crtc;
 	struct drm_device *dev;
+	struct drm_encoder *encoder;
 	struct drm_plane *plane;
 	struct msm_drm_private *priv;
 	unsigned long flags;
@@ -1050,6 +1058,27 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 
 	/* update performance setting before crtc kickoff */
 	dpu_core_perf_crtc_update(crtc, 1);
+
+	/*
+	 * A new vertical front porch, taken without a modeset (see
+	 * dpu_crtc_check_fastset()): change the frame length for the frame
+	 * that carries this commit. This runs in the commit's own commit_tail,
+	 * unlike the kickoff, which the worker of an async cursor update may
+	 * run for a state committed after it.
+	 */
+	if (cstate->vfp_retime) {
+		drm_for_each_encoder_mask(encoder, dev,
+					  crtc->state->encoder_mask) {
+			int ret = dpu_encoder_retime(encoder,
+						     &crtc->state->adjusted_mode);
+
+			if (ret)
+				DPU_ERROR("crtc%d: frame length %d not taken: %d\n",
+					  crtc->base.id,
+					  crtc->state->adjusted_mode.vtotal,
+					  ret);
+		}
+	}
 
 	/*
 	 * Final plane updates: Give each plane a chance to complete all
@@ -1236,6 +1265,9 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
+
+	cstate->modeset_forced = false;
+	cstate->vfp_retime = false;
 
 	return &cstate->base;
 }
@@ -1604,10 +1636,12 @@ static bool dpu_crtc_has_dspp(const struct drm_crtc_state *crtc_state)
 int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 				struct drm_crtc_state *new_crtc_state)
 {
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(new_crtc_state);
 	struct drm_encoder *drm_enc;
 	struct drm_crtc *crtc = new_crtc_state->crtc;
 	bool clone_mode_enabled = drm_crtc_in_clone_mode(old_crtc_state);
 	bool clone_mode_requested = drm_crtc_in_clone_mode(new_crtc_state);
+	bool force = false;
 
 	DRM_DEBUG_ATOMIC("%d\n", crtc->base.id);
 
@@ -1620,19 +1654,99 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 	if (dpu_crtc_needs_dspp(new_crtc_state) &&
 	    !dpu_crtc_needs_dspp(old_crtc_state) &&
 	    !dpu_crtc_has_dspp(old_crtc_state))
-		new_crtc_state->mode_changed = true;
+		force = true;
 
 	/* there might be cases where encoder needs a modeset too */
 	drm_for_each_encoder_mask(drm_enc, crtc->dev, new_crtc_state->encoder_mask) {
 		if (dpu_encoder_needs_modeset(drm_enc, new_crtc_state->state))
-			new_crtc_state->mode_changed = true;
+			force = true;
 	}
 
 	if ((clone_mode_requested && !clone_mode_enabled) ||
 	    (!clone_mode_requested && clone_mode_enabled))
+		force = true;
+
+	/* dpu_crtc_check_fastset() must not take these back */
+	cstate->modeset_forced = force;
+	if (force)
 		new_crtc_state->mode_changed = true;
 
 	return 0;
+}
+
+/* What dpu_crtc_check_fastset() compares beyond the vertical front porch */
+#define DPU_CRTC_FASTSET_MATCH_FLAGS	(DRM_MODE_MATCH_TIMINGS_VRR | \
+					 DRM_MODE_MATCH_FLAGS | \
+					 DRM_MODE_MATCH_3D_FLAGS | \
+					 DRM_MODE_MATCH_ASPECT_RATIO)
+
+/*
+ * Whether @new_mode differs from @old_mode in the vertical front porch alone:
+ * DRM_MODE_MATCH_TIMINGS_VRR compares the horizontal timing, the height and
+ * the lines from the start of the vertical sync to the end of the frame. The
+ * clock is compared exactly: DRM_MODE_MATCH_CLOCK would let clocks that round
+ * to the same period pass.
+ */
+static bool dpu_crtc_vfp_changed_alone(const struct drm_display_mode *old_mode,
+				       const struct drm_display_mode *new_mode)
+{
+	return old_mode->vtotal != new_mode->vtotal &&
+	       old_mode->clock == new_mode->clock &&
+	       drm_mode_match(old_mode, new_mode, DPU_CRTC_FASTSET_MATCH_FLAGS);
+}
+
+/**
+ * dpu_crtc_check_fastset - take a mode change without a modeset
+ * @old_crtc_state:	Previous CRTC state
+ * @new_crtc_state:	CRTC state to be checked, after
+ *			drm_atomic_helper_check_modeset()
+ *
+ * Clear mode_changed if the only change is the vertical front porch of the
+ * mode of a running CRTC, whose one encoder follows it on the fly, see
+ * dpu_encoder_check_retime(). The CRTC then keeps its resources, and
+ * dpu_crtc_atomic_flush() applies the new frame length.
+ */
+void dpu_crtc_check_fastset(struct drm_crtc_state *old_crtc_state,
+			    struct drm_crtc_state *new_crtc_state)
+{
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(new_crtc_state);
+	struct drm_crtc *crtc = new_crtc_state->crtc;
+	struct drm_encoder *drm_enc;
+
+	if (!new_crtc_state->mode_changed || cstate->modeset_forced)
+		return;
+
+	if (!old_crtc_state->enable || !new_crtc_state->enable ||
+	    !old_crtc_state->active || !new_crtc_state->active ||
+	    new_crtc_state->active_changed ||
+	    new_crtc_state->connectors_changed ||
+	    old_crtc_state->self_refresh_active ||
+	    new_crtc_state->self_refresh_active)
+		return;
+
+	if (old_crtc_state->encoder_mask != new_crtc_state->encoder_mask ||
+	    old_crtc_state->connector_mask != new_crtc_state->connector_mask ||
+	    hweight32(new_crtc_state->encoder_mask) != 1)
+		return;
+
+	if (!dpu_crtc_vfp_changed_alone(&old_crtc_state->mode,
+					&new_crtc_state->mode) ||
+	    !dpu_crtc_vfp_changed_alone(&old_crtc_state->adjusted_mode,
+					&new_crtc_state->adjusted_mode))
+		return;
+
+	drm_for_each_encoder_mask(drm_enc, crtc->dev, new_crtc_state->encoder_mask)
+		if (!dpu_encoder_check_retime(drm_enc,
+					      &old_crtc_state->adjusted_mode,
+					      &new_crtc_state->adjusted_mode))
+			return;
+
+	DRM_DEBUG_ATOMIC("crtc%d: vtotal %d -> %d without a modeset\n",
+			 crtc->base.id, old_crtc_state->adjusted_mode.vtotal,
+			 new_crtc_state->adjusted_mode.vtotal);
+
+	new_crtc_state->mode_changed = false;
+	cstate->vfp_retime = true;
 }
 
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,

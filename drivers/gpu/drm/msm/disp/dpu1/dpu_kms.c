@@ -57,6 +57,10 @@
 bool dpu_use_virtual_planes = true;
 module_param(dpu_use_virtual_planes, bool, 0);
 
+static bool dpu_vfp_fastset = true;
+MODULE_PARM_DESC(vfp_fastset, "Change the vertical front porch of a running DSI video mode display without a modeset (default: true)");
+module_param_named(vfp_fastset, dpu_vfp_fastset, bool, 0644);
+
 static int dpu_kms_hw_init(struct msm_kms *kms);
 static void dpu_kms_handoff_end(struct msm_kms *kms);
 static void _dpu_kms_mmu_destroy(struct dpu_kms *dpu_kms);
@@ -461,6 +465,22 @@ static int dpu_kms_check_mode_changed(struct msm_kms *kms, struct drm_atomic_com
 
 	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i)
 		dpu_crtc_check_mode_changed(old_crtc_state, new_crtc_state);
+
+	return 0;
+}
+
+static int dpu_kms_check_fastset(struct msm_kms *kms, struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *new_crtc_state;
+	struct drm_crtc_state *old_crtc_state;
+	struct drm_crtc *crtc;
+	int i;
+
+	if (!READ_ONCE(dpu_vfp_fastset))
+		return 0;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i)
+		dpu_crtc_check_fastset(old_crtc_state, new_crtc_state);
 
 	return 0;
 }
@@ -1082,6 +1102,7 @@ static const struct msm_kms_funcs kms_funcs = {
 	.enable_commit   = dpu_kms_enable_commit,
 	.disable_commit  = dpu_kms_disable_commit,
 	.check_mode_changed = dpu_kms_check_mode_changed,
+	.check_fastset   = dpu_kms_check_fastset,
 	.flush_commit    = dpu_kms_flush_commit,
 	.wait_flush      = dpu_kms_wait_flush,
 	.complete_commit = dpu_kms_complete_commit,
