@@ -345,6 +345,13 @@ struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi);
 const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi);
 void msm_dsi_handoff_hold(struct msm_dsi *msm_dsi);
 void msm_dsi_handoff_release(struct msm_dsi *msm_dsi);
+int msm_dsi_check_retime(struct msm_dsi *msm_dsi,
+			 const struct drm_display_mode *old_mode,
+			 const struct drm_display_mode *new_mode);
+int msm_dsi_retime_begin(struct msm_dsi *msm_dsi,
+			 const struct drm_display_mode *mode);
+bool msm_dsi_retime_commit(struct msm_dsi *msm_dsi);
+void msm_dsi_retime_end(struct msm_dsi *msm_dsi, bool done);
 #else
 static inline void __init msm_dsi_register(void)
 {
@@ -394,6 +401,28 @@ static inline void msm_dsi_handoff_release(struct msm_dsi *msm_dsi)
 static inline const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)
 {
 	return NULL;
+}
+
+static inline int msm_dsi_check_retime(struct msm_dsi *msm_dsi,
+				       const struct drm_display_mode *old_mode,
+				       const struct drm_display_mode *new_mode)
+{
+	return -ENODEV;
+}
+
+static inline int msm_dsi_retime_begin(struct msm_dsi *msm_dsi,
+				       const struct drm_display_mode *mode)
+{
+	return -ENODEV;
+}
+
+static inline bool msm_dsi_retime_commit(struct msm_dsi *msm_dsi)
+{
+	return false;
+}
+
+static inline void msm_dsi_retime_end(struct msm_dsi *msm_dsi, bool done)
+{
 }
 #endif
 

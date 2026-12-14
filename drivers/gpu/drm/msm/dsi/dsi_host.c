@@ -188,6 +188,10 @@ struct msm_dsi_host {
 	bool enabled;
 	bool handoff_held;	/* the link the firmware left on is held */
 	int irq;
+
+	/* between msm_dsi_host_retime_begin() and msm_dsi_host_retime_end() */
+	struct drm_display_mode *retime_mode;
+	u32 retime_total;
 };
 
 static inline u32 dsi_read(struct msm_dsi_host *msm_host, u32 reg)
@@ -2659,6 +2663,137 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 	}
 
 	return 0;
+}
+
+/**
+ * msm_dsi_host_check_retime() - whether a running video mode link can take a
+ *	new mode without being powered off and on again
+ * @host: DSI host
+ * @old_mode: mode the link runs
+ * @new_mode: new mode
+ *
+ * Of the link registers and clocks, only the vertical total depends on the
+ * vertical front porch: dsi_timing_setup() places the active area from the
+ * start of the vertical sync, and the link clocks follow from the pixel clock
+ * and the horizontal timing. The DSC parameters only depend on the picture
+ * size. A mode that differs from the running one in the vertical front porch
+ * alone thus only changes DSI_TOTAL.V_TOTAL.
+ *
+ * Return: 0 if only the vertical front porch differs, an error otherwise.
+ */
+int msm_dsi_host_check_retime(struct mipi_dsi_host *host,
+			      const struct drm_display_mode *old_mode,
+			      const struct drm_display_mode *new_mode)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO))
+		return -EINVAL;
+
+	if (old_mode->clock != new_mode->clock ||
+	    old_mode->hdisplay != new_mode->hdisplay ||
+	    old_mode->hsync_start != new_mode->hsync_start ||
+	    old_mode->hsync_end != new_mode->hsync_end ||
+	    old_mode->htotal != new_mode->htotal ||
+	    old_mode->vdisplay != new_mode->vdisplay ||
+	    old_mode->vtotal - old_mode->vsync_start !=
+	    new_mode->vtotal - new_mode->vsync_start ||
+	    old_mode->vsync_end - old_mode->vsync_start !=
+	    new_mode->vsync_end - new_mode->vsync_start)
+		return -EINVAL;
+
+	if (new_mode->vtotal < 1 ||
+	    new_mode->vtotal - 1 > DSI_TOTAL_V_TOTAL__MASK >> DSI_TOTAL_V_TOTAL__SHIFT)
+		return -EINVAL;
+
+	return 0;
+}
+
+/**
+ * msm_dsi_host_retime_begin() - prepare to change the vertical total of a
+ *	running video mode link
+ * @host: DSI host, powered on and enabled
+ * @mode: new mode, accepted by msm_dsi_host_check_retime()
+ * @subclass: lockdep subclass of the command lock of this host, for a
+ *	caller that holds the command lock of another host
+ *
+ * Holds off DCS commands until msm_dsi_host_retime_end(), as the change of
+ * the frame length is timed against the running frame, and prepares what
+ * msm_dsi_host_retime_commit() writes. The caller holds off the commits that
+ * power the link on or off.
+ *
+ * Return: 0, or an error, in which case the command lock is not held.
+ */
+int msm_dsi_host_retime_begin(struct mipi_dsi_host *host,
+			      const struct drm_display_mode *mode,
+			      unsigned int subclass)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	struct drm_display_mode *new_mode;
+
+	mutex_lock_nested(&msm_host->cmd_mutex, subclass);
+
+	if (!msm_host->power_on || !msm_host->enabled ||
+	    !(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) ||
+	    WARN_ON(msm_host->retime_mode)) {
+		mutex_unlock(&msm_host->cmd_mutex);
+		return -EINVAL;
+	}
+
+	new_mode = drm_mode_duplicate(msm_host->dev, mode);
+	if (!new_mode) {
+		mutex_unlock(&msm_host->cmd_mutex);
+		return -ENOMEM;
+	}
+
+	msm_host->retime_mode = new_mode;
+	/* the horizontal total, with its DSC adjustment, stays as it is */
+	msm_host->retime_total =
+		(dsi_read(msm_host, REG_DSI_TOTAL) & DSI_TOTAL_H_TOTAL__MASK) |
+		DSI_TOTAL_V_TOTAL(mode->vtotal - 1);
+
+	return 0;
+}
+
+/**
+ * msm_dsi_host_retime_commit() - change the vertical total of a running video
+ *	mode link
+ * @host: DSI host, between msm_dsi_host_retime_begin() and
+ *	msm_dsi_host_retime_end()
+ *
+ * The new vertical total takes effect at once, in the running frame. Callable
+ * with interrupts off.
+ *
+ * Return: whether DSI_TOTAL reads back as written.
+ */
+bool msm_dsi_host_retime_commit(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	dsi_write(msm_host, REG_DSI_TOTAL, msm_host->retime_total);
+
+	return dsi_read(msm_host, REG_DSI_TOTAL) == msm_host->retime_total;
+}
+
+/**
+ * msm_dsi_host_retime_end() - finish a change of the vertical total
+ * @host: DSI host, after msm_dsi_host_retime_begin()
+ * @done: whether the host takes @mode: written with
+ *	msm_dsi_host_retime_commit(), or left to the next power on
+ *
+ * Once done, the link is powered on again with the new mode.
+ */
+void msm_dsi_host_retime_end(struct mipi_dsi_host *host, bool done)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	if (done)
+		swap(msm_host->mode, msm_host->retime_mode);
+
+	drm_mode_destroy(msm_host->dev, msm_host->retime_mode);
+	msm_host->retime_mode = NULL;
+
+	mutex_unlock(&msm_host->cmd_mutex);
 }
 
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
