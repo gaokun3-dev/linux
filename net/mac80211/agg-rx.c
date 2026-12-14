@@ -460,6 +460,7 @@ end:
 	if (status == WLAN_STATUS_SUCCESS) {
 		__set_bit(tid, sta->ampdu_mlme.agg_session_valid);
 		__clear_bit(tid, sta->ampdu_mlme.unexpected_agg);
+		__clear_bit(tid, sta->ampdu_mlme.rx_ba_resync);
 		sta->ampdu_mlme.tid_rx_token[tid] = dialog_token;
 	}
 
@@ -467,6 +468,23 @@ end:
 		ieee80211_send_addba_resp(sta, sta->sta.addr, tid,
 					  dialog_token, status, 1, buf_size,
 					  timeout, addba_ext_data);
+}
+
+/*
+ * A device that stays up in WoWLAN can answer ADDBA requests by itself while
+ * the host sleeps, and a peer doesn't always act on the DELBA sent on suspend.
+ * Either way it may keep a session that isn't known here, and it never sends a
+ * new ADDBA for it. Ask it to set one up until it does.
+ */
+void ieee80211_sta_resync_rx_ba(struct sta_info *sta)
+{
+	unsigned int tid;
+
+	for_each_set_bit(tid, sta->ampdu_mlme.rx_ba_resync, IEEE80211_NUM_TIDS)
+		ieee80211_send_delba(sta->sdata, sta->sta.addr, tid,
+				     WLAN_BACK_RECIPIENT,
+				     WLAN_REASON_QSTA_REQUIRE_SETUP,
+				     ieee80211_s1g_use_ndp_ba(sta->sdata, sta));
 }
 
 void ieee80211_process_addba_request(struct ieee80211_local *local,
