@@ -114,6 +114,74 @@ static int himax_write_cabc(struct himax *ctx)
 	return ret < 0 ? ret : 0;
 }
 
+/* Whether the hosts took the link the firmware left running over as it runs */
+static bool himax_host_adopted(struct himax *ctx)
+{
+	return ctx->dsi[0]->host->firmware_display_adopted &&
+	       (!ctx->dsi[1] || ctx->dsi[1]->host->firmware_display_adopted);
+}
+
+/* Unlock, E2 0x00, lock, then 50 ms: how Windows switches the refresh rate */
+static int himax_write_e2(struct mipi_dsi_device *dsi)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9, 0x83, 0x12, 0x1a, 0x55, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xe2, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9, 0x00, 0x00, 0x00);
+	mipi_dsi_msleep(&dsi_ctx, 50);
+
+	return dsi_ctx.accum_err;
+}
+
+/*
+ * The hosts took the link the firmware left running over without stopping
+ * it: keep the panel as the firmware initialised it, lit, and only change what
+ * the firmware sets otherwise.
+ *
+ * The UEFI writes 0x10 to E2, its value for 60 Hz. On the BOE panel, the touch
+ * controller stops scanning with it once the video runs at 120 Hz, while
+ * 0x00, which the init sequences write, works at both rates. Write it the way
+ * Windows switches the rate, see himax_write_e2(). The video may still run at
+ * 60 Hz meanwhile, which 0x00 is fine with. The sequence can be sent again as
+ * it is, so it is tried twice. If it fails both times, touch and pen stop
+ * once the video runs at 120 Hz and stay down until the panel is next powered
+ * off and on. The full init is not run instead: it has never been tried on
+ * a running video stream.
+ *
+ * The supplies held since probe become the prepared ones. Errors are only
+ * logged: the panel is lit and stays so, and a failed prepare would not be
+ * unprepared.
+ */
+static int himax_prepare_adopted(struct himax *ctx)
+{
+	struct mipi_dsi_device *dsi = to_primary_dsi(ctx);
+	int ret;
+
+	ret = himax_write_e2(dsi);
+	if (ret)
+		ret = himax_write_e2(dsi);
+	if (ret)
+		dev_err(&dsi->dev,
+			"failed to set the frame rate register: %d; touch and pen stay down at 120 Hz until the panel is next powered off and on\n",
+			ret);
+
+	guard(mutex)(&ctx->cabc_lock);
+	/* whatever mode the firmware left, apply ours */
+	ret = himax_write_cabc(ctx);
+	if (ret) {
+		dev_warn(&dsi->dev, "failed to set CABC mode %u: %d\n",
+			 ctx->cabc_mode, ret);
+		/* the firmware's init sequences select UI mode, as ours do */
+		ctx->cabc_mode = HIMAX_CABC_UI;
+	}
+	ctx->powered = true;
+
+	dev_info(&dsi->dev, "taking over the panel the firmware left lit\n");
+
+	return 0;
+}
+
 static int himax_prepare(struct drm_panel *panel)
 {
 	struct himax *ctx = to_himax(panel);
@@ -122,6 +190,11 @@ static int himax_prepare(struct drm_panel *panel)
 	struct drm_dsc_picture_parameter_set pps;
 	int ret;
 
+	if (ctx->fw_lit && himax_host_adopted(ctx)) {
+		ctx->fw_lit = false;
+		return himax_prepare_adopted(ctx);
+	}
+
 	/*
 	 * Off until enable, also when the firmware left it on, or a brightness
 	 * write turned it on before the first prepare.
@@ -129,8 +202,9 @@ static int himax_prepare(struct drm_panel *panel)
 	backlight_disable(ctx->backlight);
 
 	/*
-	 * The panel the firmware left lit is started from scratch as well:
-	 * the supplies it holds become the prepared ones.
+	 * The panel the firmware left lit is started from scratch as well when
+	 * the hosts did not take its link over: the supplies it holds become
+	 * the prepared ones.
 	 */
 	if (ctx->fw_lit) {
 		ctx->fw_lit = false;
@@ -574,6 +648,12 @@ static int csot_ppc357db1_4_dsc_init_seq(struct mipi_dsi_multi_context *dsi_ctx)
 	 *
 	 * Both 0x00 and 0x10 are compatible with 60Hz/120Hz when DSC is active.
 	 * We use a fixed DSC-on value to remain refresh-rate agnostic.
+	 *
+	 * That holds for the picture. On the BOE panel, 0x10, which the UEFI
+	 * writes for 60 Hz, stopped the in-cell touch controller scanning once
+	 * the video ran at 120 Hz; the CSOT panel has not been measured. 0x00
+	 * works at both rates, which is why the init sequences and the takeover
+	 * of a lit panel write it.
 	 */
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xe2, 0x00);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc0, 0x23, 0x23, 0xcc, 0x22, 0x99, 0xd8);
