@@ -1465,9 +1465,14 @@ static int fastrpc_wait_for_completion(struct fastrpc_invoke_ctx *ctx,
 	return fastrpc_wait_for_response(ctx, kernel);
 }
 
-static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
-				   u32 handle, u32 sc,
-				   struct fastrpc_invoke_args *args)
+/*
+ * *unanswered, if given, is set when the DSP got the call but the wait for
+ * its answer timed out: the DSP may still be working on the call.
+ */
+static int __fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel,
+				     u32 handle, u32 sc,
+				     struct fastrpc_invoke_args *args,
+				     bool *unanswered)
 {
 	struct fastrpc_invoke_ctx *ctx = NULL;
 	int err = 0;
@@ -1527,6 +1532,8 @@ wait:
 			 ctx->ctxid, handle, ctx->nscalars);
 		/* Leave linked: a late DSP answer or notify_users() still needs to reach it. */
 		fastrpc_context_put(ctx);
+		if (unanswered)
+			*unanswered = true;
 		return err;
 	}
 	if (err)
@@ -1561,6 +1568,13 @@ bail:
 		dev_dbg(fl->sctx->dev, "Error: Invoke Failed %d\n", err);
 
 	return err;
+}
+
+static int fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel,
+				   u32 handle, u32 sc,
+				   struct fastrpc_invoke_args *args)
+{
+	return __fastrpc_internal_invoke(fl, kernel, handle, sc, args, NULL);
 }
 
 static bool is_session_rejected(struct fastrpc_user *fl, bool unsigned_pd_request)
@@ -1708,6 +1722,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	} inbuf;
 	u32 sc;
 	bool unsigned_module = false;
+	bool unanswered = false;
 
 	args = kzalloc_objs(*args, FASTRPC_CREATE_PROCESS_NARGS);
 	if (!args)
@@ -1765,7 +1780,18 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	if (err)
 		goto err_alloc;
 
+	/*
+	 * One process per fd: fl->init_mem is still set after a create that
+	 * timed out, and replacing it would leak that process's memory.
+	 */
+	spin_lock(&fl->lock);
+	if (fl->init_mem) {
+		spin_unlock(&fl->lock);
+		err = -EALREADY;
+		goto err_busy;
+	}
 	fl->init_mem = imem;
+	spin_unlock(&fl->lock);
 	args[0].ptr = (u64)(uintptr_t)&inbuf;
 	args[0].length = sizeof(inbuf);
 	args[0].fd = -1;
@@ -1797,8 +1823,17 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	if (init.attrs)
 		sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE_ATTR, 4, 0);
 
-	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
-				      sc, args);
+	err = __fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
+					sc, args, &unanswered);
+	/*
+	 * The DSP may still be creating the process in imem from the file.
+	 * Keep both, as a successful create does: fastrpc_user_free() frees
+	 * them, and the call holds fl until the DSP answers or the channel
+	 * goes away. Closing the fd asks the DSP to release the process
+	 * first.
+	 */
+	if (unanswered)
+		goto err;
 	if (err)
 		goto err_invoke;
 
@@ -1808,7 +1843,10 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	return 0;
 
 err_invoke:
+	spin_lock(&fl->lock);
 	fl->init_mem = NULL;
+	spin_unlock(&fl->lock);
+err_busy:
 	fastrpc_buf_free(imem);
 err_alloc:
 	fastrpc_map_put(map);
