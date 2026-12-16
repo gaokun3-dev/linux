@@ -57,6 +57,12 @@
 #define DPU_QSEED4_ROT_RGB_PRELOAD_V 0x3
 #define DPU_QSEED4_ROT_RGB_PRELOAD_H 0x5
 
+/*
+ * Pixels of the other half fetched at the seam of a split YUV plane: one
+ * chroma sample, enough for the bilinear filter.
+ */
+#define DPU_PLANE_SEAM_OVERFETCH 2
+
 #define DEFAULT_REFRESH_RATE	60
 
 static const uint32_t qcom_compressed_supported_formats[] = {
@@ -427,7 +433,7 @@ static void _dpu_plane_setup_scaler3(struct dpu_hw_sspp *pipe_hw,
 		struct dpu_hw_scaler3_cfg *scale_cfg,
 		const struct msm_format *fmt,
 		uint32_t chroma_subsmpl_h, uint32_t chroma_subsmpl_v,
-		unsigned int rotation)
+		unsigned int rotation, unsigned int ovf_left, unsigned int ovf_right)
 {
 	uint32_t i;
 	bool inline_rotation = rotation & DRM_MODE_ROTATE_90;
@@ -440,8 +446,9 @@ static void _dpu_plane_setup_scaler3(struct dpu_hw_sspp *pipe_hw,
 	if (inline_rotation)
 		swap(src_w, src_h);
 
+	/* Overfetched pixels feed the filter, they are not part of the scale. */
 	scale_cfg->phase_step_x[DPU_SSPP_COMP_0] =
-		mult_frac((1 << PHASE_STEP_SHIFT), src_w, dst_w);
+		mult_frac((1 << PHASE_STEP_SHIFT), src_w - ovf_left - ovf_right, dst_w);
 	scale_cfg->phase_step_y[DPU_SSPP_COMP_0] =
 		mult_frac((1 << PHASE_STEP_SHIFT), src_h, dst_h);
 
@@ -485,6 +492,16 @@ static void _dpu_plane_setup_scaler3(struct dpu_hw_sspp *pipe_hw,
 			scale_cfg->preload_x[i] = DPU_QSEED3_DEFAULT_PRELOAD_H;
 			scale_cfg->preload_y[i] = DPU_QSEED3_DEFAULT_PRELOAD_V;
 		}
+
+		/*
+		 * The preload counts the input pixels taken in before the first
+		 * output pixel: preloading the pixels fetched on the left as
+		 * well aligns the output as without them.
+		 */
+		if (i == DPU_SSPP_COMP_1_2 || i == DPU_SSPP_COMP_2)
+			scale_cfg->preload_x[i] += ovf_left / chroma_subsmpl_h;
+		else
+			scale_cfg->preload_x[i] += ovf_left;
 	}
 
 	/* An inline-rotated plane needs the scaler even when unscaled. */
@@ -563,7 +580,7 @@ static void _dpu_plane_setup_scaler(struct dpu_sw_pipe *pipe,
 			dst_height,
 			&scaler3_cfg, fmt,
 			info->hsub, info->vsub,
-			pipe_cfg->rotation);
+			pipe_cfg->rotation, pipe_cfg->ovf_left, pipe_cfg->ovf_right);
 
 	/* configure pixel extension based on scalar config */
 	_dpu_plane_setup_pixel_ext(&scaler3_cfg, &pixel_ext,
@@ -591,7 +608,7 @@ static void _dpu_plane_color_fill_pipe(struct dpu_plane_state *pstate,
 				       u32 fill_color,
 				       const struct msm_format *fmt)
 {
-	struct dpu_sw_pipe_cfg pipe_cfg;
+	struct dpu_sw_pipe_cfg pipe_cfg = {};
 
 	/* update sspp */
 	if (!pipe->sspp->ops.setup_solidfill)
@@ -929,6 +946,7 @@ static int dpu_plane_split(struct drm_plane *plane,
 	struct dpu_sw_pipe_cfg *r_pipe_cfg;
 	const struct drm_display_mode *mode = &crtc_state->adjusted_mode;
 	uint32_t max_linewidth;
+	const struct msm_format *fmt = msm_framebuffer_format(new_plane_state->fb);
 	u32 rot_maxheight = 0;
 	u32 num_lm;
 	int stage_id, num_stages;
@@ -969,6 +987,8 @@ static int dpu_plane_split(struct drm_plane *plane,
 
 		pipe_cfg = &pstate->pipe_cfg[cfg_idx];
 		r_pipe_cfg = &pstate->pipe_cfg[cfg_idx + 1];
+		pipe_cfg->ovf_left = 0;
+		pipe_cfg->ovf_right = 0;
 
 		drm_rect_fp_to_int(&pipe_cfg->src_rect, &new_plane_state->src);
 
@@ -1041,6 +1061,20 @@ static int dpu_plane_split(struct drm_plane *plane,
 			pipe_cfg->dst_rect.x2 = dst_mid;
 			r_pipe_cfg->src_rect.x1 = pipe_cfg->src_rect.x2;
 			r_pipe_cfg->dst_rect.x1 = pipe_cfg->dst_rect.x2;
+
+			/*
+			 * The scaler of each YUV pipe would otherwise repeat its
+			 * edge at the seam where the whole plane interpolates
+			 * across it. Fetch a little of the other half for the
+			 * filter. Only done for rotated planes, where it was
+			 * checked.
+			 */
+			if (rot_maxheight && MSM_FORMAT_IS_YUV(fmt)) {
+				pipe_cfg->src_rect.x2 += DPU_PLANE_SEAM_OVERFETCH;
+				pipe_cfg->ovf_right = DPU_PLANE_SEAM_OVERFETCH;
+				r_pipe_cfg->src_rect.x1 -= DPU_PLANE_SEAM_OVERFETCH;
+				r_pipe_cfg->ovf_left = DPU_PLANE_SEAM_OVERFETCH;
+			}
 			DPU_DEBUG_PLANE(pdpu, "Split wide plane into:"
 					DRM_RECT_FMT " and " DRM_RECT_FMT "\n",
 					DRM_RECT_ARG(&pipe_cfg->src_rect),
