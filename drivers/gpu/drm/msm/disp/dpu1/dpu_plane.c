@@ -801,6 +801,11 @@ static int dpu_plane_atomic_check_pipe(struct dpu_plane *pdpu,
 
 	pipe_cfg->rotation = drm_rotation_simplify(new_plane_state->rotation,
 						   supported_rotations);
+	if (pipe_cfg->rotation & ~supported_rotations) {
+		DPU_DEBUG_PLANE(pdpu, "unsupported rotation %#x\n",
+				new_plane_state->rotation);
+		return -EINVAL;
+	}
 
 	min_src_size = MSM_FORMAT_IS_YUV(fmt) ? 2 : 1;
 
@@ -987,6 +992,7 @@ static int dpu_plane_split(struct drm_plane *plane,
 
 		pipe_cfg = &pstate->pipe_cfg[cfg_idx];
 		r_pipe_cfg = &pstate->pipe_cfg[cfg_idx + 1];
+		pipe_cfg->rotation = new_plane_state->rotation;
 		pipe_cfg->ovf_left = 0;
 		pipe_cfg->ovf_right = 0;
 
@@ -1106,7 +1112,7 @@ static int dpu_plane_is_multirect_capable(struct dpu_hw_sspp *sspp,
 	    drm_rect_height(&pipe_cfg->src_rect) != drm_rect_height(&pipe_cfg->dst_rect))
 		return false;
 
-	if (pipe_cfg->rotation & DRM_MODE_ROTATE_90)
+	if (drm_rotation_90_or_270(pipe_cfg->rotation))
 		return false;
 
 	if (MSM_FORMAT_IS_YUV(fmt))
