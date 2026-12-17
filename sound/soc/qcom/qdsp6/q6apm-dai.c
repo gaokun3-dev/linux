@@ -41,6 +41,8 @@
  */
 #define PLAYBACK_PERIOD_STEP		240
 #define CAPTURE_PERIOD_STEP		480
+/* Rings longer than this many milliseconds get one watermark per period. */
+#define Q6APM_MAX_WATERMARK_LEVELS	32
 #define BUFFER_BYTES_MAX (PLAYBACK_MAX_NUM_PERIODS * PLAYBACK_MAX_PERIOD_SIZE)
 #define BUFFER_BYTES_MIN (PLAYBACK_MIN_NUM_PERIODS * PLAYBACK_MIN_PERIOD_SIZE)
 #define COMPR_PLAYBACK_MAX_FRAGMENT_SIZE (128 * 1024)
@@ -396,6 +398,21 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
 	prtd->last_pos_index = 0;
 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
 	if (q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
+		unsigned int level = prtd->pcm_size / prtd->periods;
+		unsigned int ms_bytes = frames_to_bytes(runtime, runtime->rate / 1000);
+
+		/*
+		 * For playback, raise a watermark event every millisecond of the
+		 * ring when that divides it, not only at period boundaries: user
+		 * space writes whenever a period is free, which need not be at a
+		 * boundary, and with events only there it can sleep through a
+		 * whole period.
+		 */
+		if (q6apm_dai_is_pull_playback(prtd) &&
+		    ms_bytes && prtd->pcm_size % ms_bytes == 0 &&
+		    prtd->pcm_size / ms_bytes <= Q6APM_MAX_WATERMARK_LEVELS)
+			level = ms_bytes;
+
 		/* The DSP rewrites the position once the graph runs again. */
 		if (q6apm_dai_is_pull_playback(prtd))
 			memset(prtd->pos_buffer, 0, sizeof(*prtd->pos_buffer));
@@ -407,9 +424,8 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
 				return ret;
 			}
 
-			ret = q6apm_register_watermark_event(prtd->graph,
-							     prtd->pcm_size / prtd->periods,
-							     prtd->periods);
+			ret = q6apm_register_watermark_event(prtd->graph, level,
+							     prtd->pcm_size / level);
 			if (ret < 0) {
 				dev_err(dev, "WaterMark event config failed rc = %d\n", ret);
 				return ret;
