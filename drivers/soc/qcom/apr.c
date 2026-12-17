@@ -8,7 +8,7 @@
 #include <linux/spinlock.h>
 #include <linux/idr.h>
 #include <linux/slab.h>
-#include <linux/workqueue.h>
+#include <linux/kthread.h>
 #include <linux/of_device.h>
 #include <linux/soc/qcom/apr.h>
 #include <linux/soc/qcom/pdr.h>
@@ -33,8 +33,8 @@ struct packet_router {
 	int dest_domain_id;
 	int type;
 	struct pdr_handle *pdr;
-	struct workqueue_struct *rxwq;
-	struct work_struct rx_work;
+	struct kthread_worker *rxworker;
+	struct kthread_work rx_work;
 	struct list_head rx_list;
 };
 
@@ -182,7 +182,7 @@ static int apr_callback(struct rpmsg_device *rpdev, void *buf,
 	list_add_tail(&abuf->node, &apr->rx_list);
 	spin_unlock_irqrestore(&apr->rx_lock, flags);
 
-	queue_work(apr->rxwq, &apr->rx_work);
+	kthread_queue_work(apr->rxworker, &apr->rx_work);
 
 	return 0;
 }
@@ -312,7 +312,7 @@ static int gpr_do_rx_callback(struct packet_router *gpr, struct apr_rx_buf *abuf
 	return 0;
 }
 
-static void apr_rxwq(struct work_struct *work)
+static void apr_rxwq(struct kthread_work *work)
 {
 	struct packet_router *apr = container_of(work, struct packet_router, rx_work);
 	struct apr_rx_buf *abuf, *b;
@@ -464,7 +464,7 @@ out_remove_idr:
 	spin_lock(&apr->svcs_lock);
 	idr_remove(&apr->svcs_idr, svc_id);
 	spin_unlock(&apr->svcs_lock);
-	flush_workqueue(apr->rxwq);
+	kthread_flush_worker(apr->rxworker);
 out_put_device:
 	put_device(&adev->dev);
 	return ret;
@@ -606,18 +606,23 @@ static int apr_probe(struct rpmsg_device *rpdev)
 	dev_set_drvdata(dev, apr);
 	apr->ch = rpdev->ept;
 	apr->dev = dev;
-	apr->rxwq = create_singlethread_workqueue("qcom_apr_rx");
-	if (!apr->rxwq) {
-		dev_err(apr->dev, "Failed to start Rx WQ\n");
-		return -ENOMEM;
+	/*
+	 * Replies and stream events (buffer done, watermarks) pace audio
+	 * playback: run them ahead of normal tasks.
+	 */
+	apr->rxworker = kthread_run_worker(0, "qcom_apr_rx");
+	if (IS_ERR(apr->rxworker)) {
+		dev_err(apr->dev, "Failed to start Rx worker\n");
+		return PTR_ERR(apr->rxworker);
 	}
-	INIT_WORK(&apr->rx_work, apr_rxwq);
+	sched_set_fifo_low(apr->rxworker->task);
+	kthread_init_work(&apr->rx_work, apr_rxwq);
 
 	apr->pdr = pdr_handle_alloc(apr_pd_status, apr);
 	if (IS_ERR(apr->pdr)) {
 		dev_err(dev, "Failed to init PDR handle\n");
 		ret = PTR_ERR(apr->pdr);
-		goto destroy_wq;
+		goto destroy_worker;
 	}
 
 	INIT_LIST_HEAD(&apr->rx_list);
@@ -635,8 +640,8 @@ static int apr_probe(struct rpmsg_device *rpdev)
 
 handle_release:
 	pdr_handle_release(apr->pdr);
-destroy_wq:
-	destroy_workqueue(apr->rxwq);
+destroy_worker:
+	kthread_destroy_worker(apr->rxworker);
 	return ret;
 }
 
@@ -646,7 +651,7 @@ static void apr_remove(struct rpmsg_device *rpdev)
 
 	pdr_handle_release(apr->pdr);
 	device_for_each_child(&rpdev->dev, NULL, apr_remove_device);
-	destroy_workqueue(apr->rxwq);
+	kthread_destroy_worker(apr->rxworker);
 }
 
 /*
