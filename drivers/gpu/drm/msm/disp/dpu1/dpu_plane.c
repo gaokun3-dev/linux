@@ -58,8 +58,8 @@
 #define DPU_QSEED4_ROT_RGB_PRELOAD_H 0x5
 
 /*
- * Pixels of the other half fetched at the seam of a split YUV plane: one
- * chroma sample, enough for the bilinear filter.
+ * Pixels of the other half fetched at the seam of a split rotated plane:
+ * one chroma sample for YUV, enough for the bilinear filter on RGB too.
  */
 #define DPU_PLANE_SEAM_OVERFETCH 2
 
@@ -485,9 +485,9 @@ static void _dpu_plane_setup_scaler3(struct dpu_hw_sspp *pipe_hw,
 		if (pipe_hw->cap->sblk->scaler_blk.version >= 0x3000 &&
 		    inline_rotation && !MSM_FORMAT_IS_YUV(fmt)) {
 			/*
-			 * With the default preload, the bilinear filter does
-			 * not pass an unscaled RGB image through unchanged;
-			 * 5 pixels and 3 lines do, rotated or not.
+			 * With the default preload (4/2), QSEED4 bilinear shifts
+			 * RGB by one source pixel; keep 5/3 for rotated RGB
+			 * (unscaled and scaled), leaving unrotated RGB unchanged.
 			 */
 			scale_cfg->preload_x[i] = DPU_QSEED4_ROT_RGB_PRELOAD_H;
 			scale_cfg->preload_y[i] = DPU_QSEED4_ROT_RGB_PRELOAD_V;
@@ -746,17 +746,6 @@ static int dpu_plane_check_inline_rotation(struct dpu_plane *pdpu,
 	if (drm_rect_height(src) > sblk->rotation_cfg->rot_maxheight) {
 		DPU_DEBUG_PLANE(pdpu, "invalid height for inline rot:%d max:%d\n",
 				drm_rect_height(src), sblk->rotation_cfg->rot_maxheight);
-		return -EINVAL;
-	}
-
-	/*
-	 * The scaler settings for rotated RGB are only known to reproduce
-	 * the image unscaled.
-	 */
-	if (!MSM_FORMAT_IS_YUV(fmt) &&
-	    (drm_rect_width(src) != drm_rect_height(dst) ||
-	     drm_rect_height(src) != drm_rect_width(dst))) {
-		DPU_DEBUG_PLANE(pdpu, "scaled inline rotation of RGB unsupported\n");
 		return -EINVAL;
 	}
 
@@ -1088,13 +1077,22 @@ static int dpu_plane_split(struct drm_plane *plane,
 			r_pipe_cfg->dst_rect.x1 = pipe_cfg->dst_rect.x2;
 
 			/*
-			 * The scaler of each YUV pipe would otherwise repeat its
+			 * The scaler of each pipe would otherwise repeat its
 			 * edge at the seam where the whole plane interpolates
 			 * across it. Fetch a little of the other half for the
 			 * filter. Only done for rotated planes, where it was
 			 * checked.
 			 */
-			if (rot_maxheight && MSM_FORMAT_IS_YUV(fmt)) {
+			if (rot_maxheight &&
+			    (MSM_FORMAT_IS_YUV(fmt) ||
+			     drm_rect_width(&pipe_cfg->src_rect) !=
+			     drm_rect_width(&pipe_cfg->dst_rect) ||
+			     drm_rect_width(&r_pipe_cfg->src_rect) !=
+			     drm_rect_width(&r_pipe_cfg->dst_rect)) &&
+			    drm_rect_width(&pipe_cfg->src_rect) >= DPU_PLANE_SEAM_OVERFETCH &&
+			    drm_rect_width(&r_pipe_cfg->src_rect) >= DPU_PLANE_SEAM_OVERFETCH &&
+			    drm_rect_width(&pipe_cfg->src_rect) + DPU_PLANE_SEAM_OVERFETCH <= rot_maxheight &&
+			    drm_rect_width(&r_pipe_cfg->src_rect) + DPU_PLANE_SEAM_OVERFETCH <= rot_maxheight) {
 				pipe_cfg->src_rect.x2 += DPU_PLANE_SEAM_OVERFETCH;
 				pipe_cfg->ovf_right = DPU_PLANE_SEAM_OVERFETCH;
 				r_pipe_cfg->src_rect.x1 -= DPU_PLANE_SEAM_OVERFETCH;
