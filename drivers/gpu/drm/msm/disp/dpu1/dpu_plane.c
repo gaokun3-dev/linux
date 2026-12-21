@@ -754,6 +754,17 @@ static int dpu_plane_check_inline_rotation(struct dpu_plane *pdpu,
 		return -EINVAL;
 	}
 
+	/*
+	 * Without pre-downscale, which this driver does not program, the
+	 * inline rotation path downscales the width of the source before
+	 * rotation, the height on screen, by at most 11/5.
+	 */
+	if (drm_rect_width(src) > mult_frac(drm_rect_height(dst), 11, 5)) {
+		DPU_DEBUG_PLANE(pdpu, "downscale too large for inline rot: %d to %d\n",
+				drm_rect_width(src), drm_rect_height(dst));
+		return -EINVAL;
+	}
+
 	supported_formats = sblk->rotation_cfg->rot_format_list;
 	num_formats = sblk->rotation_cfg->rot_num_formats;
 
