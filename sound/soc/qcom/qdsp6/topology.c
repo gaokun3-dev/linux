@@ -1217,6 +1217,13 @@ static int audioreach_link_load(struct snd_soc_component *component, int index,
 {
 	link->nonatomic = true;
 	link->dynamic = true;
+	/*
+	 * Start playback back ends (codec DMA port, amplifier unmute) before
+	 * the front end: a pull-mode front end graph fetches from the ring from
+	 * the moment it starts, and user space cannot write until the trigger
+	 * returns.
+	 */
+	link->trigger[SNDRV_PCM_STREAM_PLAYBACK] = SND_SOC_DPCM_TRIGGER_POST;
 	link->platforms->name = NULL;
 	link->platforms->of_node = of_get_compatible_child(component->dev->of_node,
 							   "qcom,q6apm-dais");
