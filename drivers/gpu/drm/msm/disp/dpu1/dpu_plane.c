@@ -719,9 +719,10 @@ static int dpu_plane_check_inline_rotation(struct dpu_plane *pdpu,
 		return -EINVAL;
 	}
 
-	if (drm_rect_width(src) > sblk->rotation_cfg->rot_maxheight) {
+	/* The limit applies to the height of the source before rotation. */
+	if (drm_rect_height(src) > sblk->rotation_cfg->rot_maxheight) {
 		DPU_DEBUG_PLANE(pdpu, "invalid height for inline rot:%d max:%d\n",
-				src->y2, sblk->rotation_cfg->rot_maxheight);
+				drm_rect_height(src), sblk->rotation_cfg->rot_maxheight);
 		return -EINVAL;
 	}
 
@@ -838,6 +839,28 @@ static int dpu_plane_atomic_check_pipe(struct dpu_plane *pdpu,
 #define MAX_UPSCALE_RATIO	20
 #define MAX_DOWNSCALE_RATIO	4
 
+/*
+ * Smallest source height before rotation that the SSPPs with inline
+ * rotation accept, or 0 if none can rotate.
+ */
+static u32 dpu_plane_rot_maxheight(const struct dpu_mdss_cfg *catalog)
+{
+	u32 maxheight = 0;
+	int i;
+
+	for (i = 0; i < catalog->sspp_count; i++) {
+		const struct dpu_sspp_cfg *cfg = &catalog->sspp[i];
+		const struct dpu_rotation_cfg *rot = cfg->sblk->rotation_cfg;
+
+		if (!test_bit(DPU_SSPP_INLINE_ROTATION, &cfg->features) || !rot)
+			continue;
+		if (!maxheight || rot->rot_maxheight < maxheight)
+			maxheight = rot->rot_maxheight;
+	}
+
+	return maxheight;
+}
+
 static int dpu_plane_atomic_check_nosspp(struct drm_plane *plane,
 					 struct drm_plane_state *new_plane_state,
 					 const struct drm_crtc_state *crtc_state)
@@ -906,10 +929,14 @@ static int dpu_plane_split(struct drm_plane *plane,
 	struct dpu_sw_pipe_cfg *r_pipe_cfg;
 	const struct drm_display_mode *mode = &crtc_state->adjusted_mode;
 	uint32_t max_linewidth;
+	u32 rot_maxheight = 0;
 	u32 num_lm;
 	int stage_id, num_stages;
+	int src_mid, dst_mid;
 
 	max_linewidth = pdpu->catalog->caps->max_linewidth;
+	if (drm_rotation_90_or_270(new_plane_state->rotation))
+		rot_maxheight = dpu_plane_rot_maxheight(pdpu->catalog);
 
 	/* In non-virtual plane case, one mixer pair is always needed. */
 	num_lm = dpu_crtc_get_num_lm(crtc_state);
@@ -974,9 +1001,15 @@ static int dpu_plane_split(struct drm_plane *plane,
 		DPU_DEBUG_PLANE(pdpu, "Got clip src:" DRM_RECT_FMT " dst: " DRM_RECT_FMT "\n",
 				DRM_RECT_ARG(&pipe_cfg->src_rect), DRM_RECT_ARG(&pipe_cfg->dst_rect));
 
-		/* Split wide rect into 2 rect */
+		/*
+		 * Split wide rect into 2 rect. A rotated plane is also split
+		 * when it is wider on screen than an SSPP can rotate: its width
+		 * on screen is its source height before rotation.
+		 */
 		if ((drm_rect_width(&pipe_cfg->src_rect) > max_linewidth) ||
-		     _dpu_plane_calc_clk(mode, pipe_cfg) > max_mdp_clk_rate) {
+		     _dpu_plane_calc_clk(mode, pipe_cfg) > max_mdp_clk_rate ||
+		     (rot_maxheight &&
+		      drm_rect_width(&pipe_cfg->src_rect) > rot_maxheight)) {
 
 			if (drm_rect_width(&pipe_cfg->src_rect) > 2 * max_linewidth) {
 				DPU_DEBUG_PLANE(pdpu, "invalid src " DRM_RECT_FMT " line:%u\n",
@@ -985,8 +1018,27 @@ static int dpu_plane_split(struct drm_plane *plane,
 			}
 
 			memcpy(r_pipe_cfg, pipe_cfg, sizeof(struct dpu_sw_pipe_cfg));
-			pipe_cfg->src_rect.x2 = (pipe_cfg->src_rect.x1 + pipe_cfg->src_rect.x2) >> 1;
-			pipe_cfg->dst_rect.x2 = (pipe_cfg->dst_rect.x1 + pipe_cfg->dst_rect.x2) >> 1;
+			src_mid = (pipe_cfg->src_rect.x1 + pipe_cfg->src_rect.x2) >> 1;
+			dst_mid = (pipe_cfg->dst_rect.x1 + pipe_cfg->dst_rect.x2) >> 1;
+
+			/*
+			 * A YUV pipe has to start on a chroma sample. Rotated
+			 * planes are split at the inline rotation limit, so an
+			 * odd middle is common there. Count from the start of
+			 * the plane: depending on the rotation and reflection,
+			 * screen x runs along or against the framebuffer.
+			 */
+			if (MSM_FORMAT_IS_YUV(fmt) &&
+			    ((src_mid - pipe_cfg->src_rect.x1) & 1)) {
+				src_mid--;
+				dst_mid = pipe_cfg->dst_rect.x1 +
+					  mult_frac(src_mid - pipe_cfg->src_rect.x1,
+						    drm_rect_width(&pipe_cfg->dst_rect),
+						    drm_rect_width(&pipe_cfg->src_rect));
+			}
+
+			pipe_cfg->src_rect.x2 = src_mid;
+			pipe_cfg->dst_rect.x2 = dst_mid;
 			r_pipe_cfg->src_rect.x1 = pipe_cfg->src_rect.x2;
 			r_pipe_cfg->dst_rect.x1 = pipe_cfg->dst_rect.x2;
 			DPU_DEBUG_PLANE(pdpu, "Split wide plane into:"
