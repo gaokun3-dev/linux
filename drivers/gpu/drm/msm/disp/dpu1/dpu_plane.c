@@ -1500,17 +1500,27 @@ static void dpu_plane_sspp_update_pipe(struct drm_plane *plane,
 
 	if (pipe->sspp->ops.setup_format) {
 		unsigned int rotation = pipe_cfg->rotation;
+		bool flip_lr = rotation & DRM_MODE_REFLECT_X;
+		bool flip_ud = rotation & DRM_MODE_REFLECT_Y;
 
 		src_flags = 0x0;
 
-		if (rotation & DRM_MODE_REFLECT_X)
+		/*
+		 * The SSPP's ROT90 turns the image clockwise, DRM_MODE_ROTATE_90
+		 * asks for counter-clockwise: add a 180 degree turn, i.e. both
+		 * flips.
+		 */
+		if (rotation & DRM_MODE_ROTATE_90) {
+			src_flags |= DPU_SSPP_ROT_90;
+			flip_lr = !flip_lr;
+			flip_ud = !flip_ud;
+		}
+
+		if (flip_lr)
 			src_flags |= DPU_SSPP_FLIP_LR;
 
-		if (rotation & DRM_MODE_REFLECT_Y)
+		if (flip_ud)
 			src_flags |= DPU_SSPP_FLIP_UD;
-
-		if (rotation & DRM_MODE_ROTATE_90)
-			src_flags |= DPU_SSPP_ROT_90;
 
 		/* update format */
 		pipe->sspp->ops.setup_format(pipe, fmt, src_flags);
