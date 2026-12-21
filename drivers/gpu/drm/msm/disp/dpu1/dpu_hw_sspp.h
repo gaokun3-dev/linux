@@ -151,6 +151,12 @@ struct dpu_sw_pipe_cfg {
 	struct drm_rect src_rect;
 	struct drm_rect dst_rect;
 	unsigned int rotation;
+	/*
+	 * Source pixels fetched before and after those that make up the
+	 * output, on the screen's x axis, which only feed the scaler.
+	 */
+	unsigned int ovf_left;
+	unsigned int ovf_right;
 };
 
 /**
