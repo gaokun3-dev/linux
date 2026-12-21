@@ -13,6 +13,9 @@ void msm_dp_aux_unregister(struct drm_dp_aux *msm_dp_aux);
 irqreturn_t msm_dp_aux_isr(struct drm_dp_aux *msm_dp_aux, u32 isr);
 void msm_dp_aux_enable_xfers(struct drm_dp_aux *msm_dp_aux, bool enabled);
 void msm_dp_aux_init(struct drm_dp_aux *msm_dp_aux);
+void msm_dp_aux_lock(struct drm_dp_aux *msm_dp_aux, unsigned int subclass);
+void msm_dp_aux_unlock(struct drm_dp_aux *msm_dp_aux);
+void msm_dp_aux_init_locked(struct drm_dp_aux *msm_dp_aux);
 void msm_dp_aux_deinit(struct drm_dp_aux *msm_dp_aux);
 void msm_dp_aux_reconfig(struct drm_dp_aux *msm_dp_aux);
 

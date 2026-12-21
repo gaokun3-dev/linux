@@ -234,6 +234,9 @@ void msm_kms_handoff_unmap(struct msm_kms *kms);
  * does, just before the first modeset of a DRM client), system suspend,
  * shutdown or teardown.  msm_handoff_end() then stops the pipeline and resets
  * MDSS, and everything is initialised from scratch, as without this.
+ *
+ * With msm.fw_handoff=2, DisplayPort controllers resuming do not end it; the
+ * MDSS reset at its end then sets up again those that are active.
  */
 struct msm_handoff {
 	struct device *mdss_dev;	/* whose core reset was skipped at probe */
@@ -260,6 +263,9 @@ void msm_handoff_release_dpu_clocks(void);
 void msm_handoff_wait_blank(void);
 void msm_handoff_start(struct msm_kms *kms);
 void msm_handoff_end(void);
+bool msm_handoff_keeps_dp(void);
+void msm_handoff_dp_resume_begin(void);
+void msm_handoff_dp_resume_end(void);
 void msm_mdss_handoff_reset(struct device *mdss_dev);
 bool msm_use_mmu(struct drm_device *dev);
 
@@ -436,6 +442,8 @@ void msm_dp_snapshot(struct msm_disp_state *disp_state, struct msm_dp *dp_displa
 bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
 			       const struct drm_display_mode *mode);
 bool msm_dp_wide_bus_available(const struct msm_dp *dp_display);
+bool msm_dp_handoff_reset_begin(struct msm_dp *dp_display);
+void msm_dp_handoff_reset_end(struct msm_dp *dp_display);
 
 #else
 static inline int __init msm_dp_register(void)
@@ -466,6 +474,15 @@ static inline bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
 static inline bool msm_dp_wide_bus_available(const struct msm_dp *dp_display)
 {
 	return false;
+}
+
+static inline bool msm_dp_handoff_reset_begin(struct msm_dp *dp_display)
+{
+	return false;
+}
+
+static inline void msm_dp_handoff_reset_end(struct msm_dp *dp_display)
+{
 }
 
 #endif

@@ -16,10 +16,48 @@
 #include "msm_drv.h"
 #include "msm_kms.h"
 
-static bool fw_handoff = true;
-module_param(fw_handoff, bool, 0444);
+/*
+ * 0: reset the display core at probe.
+ * 1: keep the display the firmware left lit until something else needs the
+ *    display hardware, see struct msm_handoff.
+ * 2: as 1, but DisplayPort controllers resuming, as probing their connectors
+ *    does, do not end it.
+ */
+static unsigned int fw_handoff = 1;
+
+/* 0, 1 or 2, or as the boolean it was: y, n, on, off and so on mean 1 and 0 */
+static int fw_handoff_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int n;
+	bool b;
+
+	/* a bare msm.fw_handoff, as for a boolean */
+	if (!val)
+		val = "1";
+
+	if (kstrtouint(val, 0, &n)) {
+		if (kstrtobool(val, &b))
+			return -EINVAL;
+		n = b;
+	}
+
+	if (n > 2)
+		return -EINVAL;
+
+	*(unsigned int *)kp->arg = n;
+
+	return 0;
+}
+
+static const struct kernel_param_ops fw_handoff_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = fw_handoff_set,
+	.get = param_get_uint,
+};
+
+module_param_cb(fw_handoff, &fw_handoff_ops, &fw_handoff, 0444);
 MODULE_PARM_DESC(fw_handoff,
-		 "Keep the display the firmware left lit at probe (default: true)");
+		 "Keep the display the firmware left lit at probe: 0 no, 1 until the display hardware is needed (default), 2 also across DisplayPort probes");
 
 struct msm_handoff msm_handoff;
 static DEFINE_MUTEX(msm_handoff_lock);
@@ -188,6 +226,12 @@ void msm_handoff_wait_blank(void)
 		pr_warn("msm: no vertical blanking of the firmware display seen\n");
 }
 
+/* Whether msm.fw_handoff=2: DisplayPort controllers do not end the handoff */
+bool msm_handoff_keeps_dp(void)
+{
+	return fw_handoff >= 2;
+}
+
 /* @kms holds the firmware pipeline now, see msm_handoff_end() */
 void msm_handoff_start(struct msm_kms *kms)
 {
@@ -212,4 +256,34 @@ void msm_handoff_end(void)
 	msm_handoff.kms->funcs->handoff_end(msm_handoff.kms);
 	msm_handoff.active = false;
 	msm_handoff.kms = NULL;
+}
+
+/**
+ * msm_handoff_dp_resume_begin() - a DisplayPort controller is about to be set
+ *	up, from its runtime resume
+ *
+ * With msm.fw_handoff=1 that ends the handoff, before the controller is set
+ * up: the display core reset this involves would undo its setup.  With
+ * msm.fw_handoff=2 the handoff goes on, and the controller is set up under the
+ * handoff lock until msm_handoff_dp_resume_end(), so that such a reset does not
+ * come in between.  A reset after that sets the controller up again if it is
+ * active by then, see msm_dp_handoff_reset_begin().  A runtime resume that has
+ * dropped the handoff lock but not returned yet is not covered; it would have
+ * to stay so through the 40 ms the end of the handoff waits before the reset.
+ */
+void msm_handoff_dp_resume_begin(void)
+{
+	if (!msm_handoff_keeps_dp()) {
+		msm_handoff_end();
+		return;
+	}
+
+	mutex_lock(&msm_handoff_lock);
+}
+
+/* The DisplayPort controller is set up, see msm_handoff_dp_resume_begin() */
+void msm_handoff_dp_resume_end(void)
+{
+	if (msm_handoff_keeps_dp())
+		mutex_unlock(&msm_handoff_lock);
 }

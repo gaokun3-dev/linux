@@ -1352,7 +1352,9 @@ static void dpu_kms_handoff_hold(struct dpu_kms *dpu_kms)
 static void dpu_kms_handoff_end(struct msm_kms *kms)
 {
 	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
+	struct msm_drm_private *priv = dpu_kms->dev->dev_private;
 	unsigned long mask = dpu_kms->handoff_intf_mask;
+	bool dp_held[ARRAY_SIZE(priv->kms->dp)] = {};
 	int i;
 
 	for_each_set_bit(i, &mask, INTF_MAX - INTF_0) {
@@ -1365,9 +1367,19 @@ static void dpu_kms_handoff_end(struct msm_kms *kms)
 	/* let the last frame end, as dpu_encoder_phys_vid_disable() does */
 	msleep(40);
 
+	/* with msm.fw_handoff=2, DisplayPort controllers may be set up by now */
+	if (msm_handoff_keeps_dp())
+		for (i = 0; i < ARRAY_SIZE(priv->kms->dp); i++)
+			if (priv->kms->dp[i])
+				dp_held[i] = msm_dp_handoff_reset_begin(priv->kms->dp[i]);
+
 	msm_mdss_handoff_reset(dpu_kms->pdev->dev.parent);
 	dpu_vbif_init_memtypes(dpu_kms);
 	dpu_kms_setup_dp_phy_intf(dpu_kms);
+
+	for (i = 0; i < ARRAY_SIZE(priv->kms->dp); i++)
+		if (dp_held[i])
+			msm_dp_handoff_reset_end(priv->kms->dp[i]);
 
 	dpu_kms_handoff_drop(dpu_kms);
 	pm_runtime_put(&dpu_kms->pdev->dev);
