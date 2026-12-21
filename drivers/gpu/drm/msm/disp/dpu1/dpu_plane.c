@@ -54,6 +54,8 @@
 #define DPU_QSEED3_DEFAULT_PRELOAD_V 0x3
 #define DPU_QSEED4_DEFAULT_PRELOAD_V 0x2
 #define DPU_QSEED4_DEFAULT_PRELOAD_H 0x4
+#define DPU_QSEED4_ROT_RGB_PRELOAD_V 0x3
+#define DPU_QSEED4_ROT_RGB_PRELOAD_H 0x5
 
 #define DEFAULT_REFRESH_RATE	60
 
@@ -467,7 +469,16 @@ static void _dpu_plane_setup_scaler3(struct dpu_hw_sspp *pipe_hw,
 			scale_cfg->src_height[i] /= chroma_subsmpl_v;
 		}
 
-		if (pipe_hw->cap->sblk->scaler_blk.version >= 0x3000) {
+		if (pipe_hw->cap->sblk->scaler_blk.version >= 0x3000 &&
+		    inline_rotation && !MSM_FORMAT_IS_YUV(fmt)) {
+			/*
+			 * With the default preload, the bilinear filter does
+			 * not pass an unscaled RGB image through unchanged;
+			 * 5 pixels and 3 lines do, rotated or not.
+			 */
+			scale_cfg->preload_x[i] = DPU_QSEED4_ROT_RGB_PRELOAD_H;
+			scale_cfg->preload_y[i] = DPU_QSEED4_ROT_RGB_PRELOAD_V;
+		} else if (pipe_hw->cap->sblk->scaler_blk.version >= 0x3000) {
 			scale_cfg->preload_x[i] = DPU_QSEED4_DEFAULT_PRELOAD_H;
 			scale_cfg->preload_y[i] = DPU_QSEED4_DEFAULT_PRELOAD_V;
 		} else {
@@ -475,8 +486,10 @@ static void _dpu_plane_setup_scaler3(struct dpu_hw_sspp *pipe_hw,
 			scale_cfg->preload_y[i] = DPU_QSEED3_DEFAULT_PRELOAD_V;
 		}
 	}
+
+	/* An inline-rotated plane needs the scaler even when unscaled. */
 	if (!(MSM_FORMAT_IS_YUV(fmt)) && (src_h == dst_h)
-		&& (src_w == dst_w))
+		&& (src_w == dst_w) && !inline_rotation)
 		return;
 
 	scale_cfg->dst_width = dst_w;
@@ -689,9 +702,11 @@ static void dpu_plane_cleanup_fb(struct drm_plane *plane,
 
 static int dpu_plane_check_inline_rotation(struct dpu_plane *pdpu,
 					   struct dpu_sw_pipe *pipe,
-					   struct drm_rect src,
+					   const struct dpu_sw_pipe_cfg *pipe_cfg,
 					   const struct msm_format *fmt)
 {
+	const struct drm_rect *src = &pipe_cfg->src_rect;
+	const struct drm_rect *dst = &pipe_cfg->dst_rect;
 	const struct dpu_sspp_sub_blks *sblk = pipe->sspp->cap->sblk;
 	size_t num_formats;
 	const u32 *supported_formats;
@@ -704,9 +719,20 @@ static int dpu_plane_check_inline_rotation(struct dpu_plane *pdpu,
 		return -EINVAL;
 	}
 
-	if (drm_rect_width(&src) > sblk->rotation_cfg->rot_maxheight) {
+	if (drm_rect_width(src) > sblk->rotation_cfg->rot_maxheight) {
 		DPU_DEBUG_PLANE(pdpu, "invalid height for inline rot:%d max:%d\n",
-				src.y2, sblk->rotation_cfg->rot_maxheight);
+				src->y2, sblk->rotation_cfg->rot_maxheight);
+		return -EINVAL;
+	}
+
+	/*
+	 * The scaler settings for rotated RGB are only known to reproduce
+	 * the image unscaled.
+	 */
+	if (!MSM_FORMAT_IS_YUV(fmt) &&
+	    (drm_rect_width(src) != drm_rect_height(dst) ||
+	     drm_rect_height(src) != drm_rect_width(dst))) {
+		DPU_DEBUG_PLANE(pdpu, "scaled inline rotation of RGB unsupported\n");
 		return -EINVAL;
 	}
 
@@ -795,7 +821,7 @@ static int dpu_plane_atomic_check_pipe(struct dpu_plane *pdpu,
 	}
 
 	if (pipe_cfg->rotation & DRM_MODE_ROTATE_90) {
-		ret = dpu_plane_check_inline_rotation(pdpu, pipe, pipe_cfg->src_rect, fmt);
+		ret = dpu_plane_check_inline_rotation(pdpu, pipe, pipe_cfg, fmt);
 		if (ret)
 			return ret;
 	}
