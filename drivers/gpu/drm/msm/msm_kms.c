@@ -169,6 +169,13 @@ static int msm_kms_fault_handler(void *arg, unsigned long iova, int flags, void 
 {
 	struct msm_kms *kms = arg;
 
+	/*
+	 * While the display the firmware left lit is kept, the CRTC state the
+	 * snapshot duplicates may not exist yet.
+	 */
+	if (msm_handoff_owns(kms->dev->dev->parent))
+		return -ENOSYS;
+
 	if (atomic_read(&kms->fault_snapshot_capture) == 0) {
 		msm_disp_snapshot_state(kms->dev);
 		atomic_inc(&kms->fault_snapshot_capture);
@@ -179,6 +186,7 @@ static int msm_kms_fault_handler(void *arg, unsigned long iova, int flags, void 
 
 struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_dev)
 {
+	bool premap, premapped = false;
 	struct drm_gpuvm *vm;
 	struct msm_mmu *mmu;
 	struct device *mdp_dev = dev->dev;
@@ -199,7 +207,18 @@ struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_de
 		return ERR_PTR(-ENODEV);
 	}
 
-	mmu = msm_iommu_disp_new(iommu_dev, 0);
+	/*
+	 * The DPU keeps scanning out the firmware's framebuffer, by its
+	 * physical address, until the handoff ends.
+	 */
+	premap = msm_handoff_owns(mdss_dev) && msm_handoff.fb_size;
+	if (premap)
+		mmu = msm_iommu_disp_new_premapped(iommu_dev, 0,
+						   msm_handoff.fb_base,
+						   msm_handoff.fb_size,
+						   &premapped);
+	else
+		mmu = msm_iommu_disp_new(iommu_dev, 0);
 	if (IS_ERR(mmu))
 		return ERR_CAST(mmu);
 
@@ -211,9 +230,43 @@ struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_de
 		return vm;
 	}
 
+	if (premap && premapped) {
+		struct dma_resv *resv = drm_gpuvm_resv(vm);
+
+		/* never hand that range out while it is mapped 1:1 */
+		msm_handoff.fb_node.start = msm_handoff.fb_base;
+		msm_handoff.fb_node.size = msm_handoff.fb_size;
+		dma_resv_lock(resv, NULL);
+		if (drm_mm_reserve_node(&to_msm_vm(vm)->mm, &msm_handoff.fb_node))
+			drm_warn(dev, "firmware framebuffer %pa is outside the display VM\n",
+				 &msm_handoff.fb_base);
+		dma_resv_unlock(resv);
+		msm_handoff.mmu = mmu;
+	}
+
 	msm_mmu_set_fault_handler(to_msm_vm(vm)->mmu, kms, msm_kms_fault_handler);
 
 	return vm;
+}
+
+/* The firmware framebuffer is no longer scanned out: unmap it. */
+void msm_kms_handoff_unmap(struct msm_kms *kms)
+{
+	struct msm_mmu *mmu = msm_handoff.mmu;
+	struct dma_resv *resv;
+
+	if (!mmu)
+		return;
+
+	mmu->funcs->unmap(mmu, msm_handoff.fb_base, msm_handoff.fb_size);
+
+	resv = drm_gpuvm_resv(kms->vm);
+	dma_resv_lock(resv, NULL);
+	if (drm_mm_node_allocated(&msm_handoff.fb_node))
+		drm_mm_remove_node(&msm_handoff.fb_node);
+	dma_resv_unlock(resv);
+
+	msm_handoff.mmu = NULL;
 }
 
 void msm_drm_kms_unregister(struct device *dev)
@@ -347,6 +400,9 @@ int msm_kms_pm_prepare(struct device *dev)
 	if (!priv || !priv->kms)
 		return 0;
 
+	/* nothing would stop the firmware's display for suspend */
+	msm_handoff_end();
+
 	return drm_mode_config_helper_suspend(ddev);
 }
 
@@ -373,8 +429,11 @@ void msm_kms_shutdown(struct platform_device *pdev)
 	 * msm_drm_init, drm_dev->registered is used as an indicator that the
 	 * shutdown will be successful.
 	 */
-	if (drm && drm->registered && priv->kms)
+	if (drm && drm->registered && priv->kms) {
+		/* no modeset stops the firmware's display, kept until now */
+		msm_handoff_end();
 		drm_atomic_helper_shutdown(drm);
+	}
 }
 
 void msm_drm_kms_post_init(struct device *dev)
