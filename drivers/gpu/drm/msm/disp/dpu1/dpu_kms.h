@@ -108,6 +108,12 @@ struct dpu_kms {
 	atomic_t bandwidth_ref;
 	struct icc_path *path[2];
 	u32 num_paths;
+
+	/*
+	 * The interfaces the firmware left running for the display it lit
+	 * (bits of INTF_x - INTF_0), see struct msm_handoff
+	 */
+	u32 handoff_intf_mask;
 };
 
 struct vsync_info {
@@ -175,5 +181,6 @@ int dpu_enable_vblank(struct msm_kms *kms, struct drm_crtc *crtc);
 void dpu_disable_vblank(struct msm_kms *kms, struct drm_crtc *crtc);
 
 unsigned long dpu_kms_get_clk_rate(struct dpu_kms *dpu_kms, char *clock_name);
+
 
 #endif /* __dpu_kms_H__ */

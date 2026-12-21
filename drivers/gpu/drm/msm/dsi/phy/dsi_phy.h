@@ -22,6 +22,7 @@ struct msm_dsi_phy_ops {
 	int (*restore_pll_state)(struct msm_dsi_phy *phy);
 	bool (*set_continuous_clock)(struct msm_dsi_phy *phy, bool enable);
 	int (*parse_dt_properties)(struct msm_dsi_phy *phy);
+	void (*handoff_end)(struct msm_dsi_phy *phy);
 };
 
 struct msm_dsi_phy_cfg {
@@ -122,6 +123,15 @@ struct msm_dsi_phy {
 	struct clk_hw_onecell_data *provided_clocks;
 
 	bool state_saved;
+
+	/*
+	 * The firmware left this PHY powered for the display it lit (and, on
+	 * the clock master, its PLL locked), and it is kept until the handoff
+	 * ends: until msm_dsi_phy_handoff_end(), preparing the PLL leaves it
+	 * running.
+	 */
+	bool handoff;
+	bool handoff_held;	/* supplies and runtime PM held for it */
 };
 
 /*

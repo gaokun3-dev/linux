@@ -732,7 +732,16 @@ static const struct msm_mmu_funcs funcs = {
 		.set_stall = msm_iommu_set_stall,
 };
 
-struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
+/*
+ * premap_size bytes at premap_base end up mapped 1:1, read-only, a buffer the
+ * device keeps scanning out while the domain is attached: see
+ * msm_handoff_wait_blank().  *premapped tells whether that worked.
+ */
+static struct msm_mmu *msm_iommu_new_premapped(struct device *dev,
+					       unsigned long quirks,
+					       phys_addr_t premap_base,
+					       size_t premap_size,
+					       bool *premapped)
 {
 	struct iommu_domain *domain;
 	struct msm_iommu *iommu;
@@ -771,6 +780,13 @@ struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
 		}
 	}
 
+	/*
+	 * The domain gets its page table at the attach, so the buffer can only
+	 * be mapped right after it: do both while the display does not fetch.
+	 */
+	if (premap_size)
+		msm_handoff_wait_blank();
+
 	ret = iommu_attach_device(iommu->domain, dev);
 	if (ret) {
 		iommu_domain_free(domain);
@@ -778,15 +794,34 @@ struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
 		return ERR_PTR(ret);
 	}
 
+	if (premap_size) {
+		ret = iommu_map(domain, premap_base, premap_base, premap_size,
+				IOMMU_READ, GFP_KERNEL);
+		if (ret)
+			dev_warn(dev, "cannot map the firmware framebuffer %pa: %d\n",
+				 &premap_base, ret);
+		*premapped = !ret;
+	}
+
 	return &iommu->base;
 }
 
-struct msm_mmu *msm_iommu_disp_new(struct device *dev, unsigned long quirks)
+struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
+{
+	return msm_iommu_new_premapped(dev, quirks, 0, 0, NULL);
+}
+
+struct msm_mmu *msm_iommu_disp_new_premapped(struct device *dev,
+					     unsigned long quirks,
+					     phys_addr_t premap_base,
+					     size_t premap_size,
+					     bool *premapped)
 {
 	struct msm_iommu *iommu;
 	struct msm_mmu *mmu;
 
-	mmu = msm_iommu_new(dev, quirks);
+	mmu = msm_iommu_new_premapped(dev, quirks, premap_base, premap_size,
+				      premapped);
 	if (IS_ERR(mmu))
 		return mmu;
 
@@ -794,6 +829,11 @@ struct msm_mmu *msm_iommu_disp_new(struct device *dev, unsigned long quirks)
 	iommu_set_fault_handler(iommu->domain, msm_disp_fault_handler, iommu);
 
 	return mmu;
+}
+
+struct msm_mmu *msm_iommu_disp_new(struct device *dev, unsigned long quirks)
+{
+	return msm_iommu_disp_new_premapped(dev, quirks, 0, 0, NULL);
 }
 
 struct msm_mmu *msm_iommu_gpu_new(struct device *dev, struct msm_gpu *gpu, unsigned long quirks)

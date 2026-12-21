@@ -1169,6 +1169,12 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 	unsigned int cwb_mask = 0;
 	int i;
 
+	/*
+	 * Nothing may program the display core while the pipeline the
+	 * firmware left lit runs: stop it first, see struct msm_handoff.
+	 */
+	msm_handoff_end();
+
 	if (!drm_enc) {
 		DPU_ERROR("invalid encoder\n");
 		return;

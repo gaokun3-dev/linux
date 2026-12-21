@@ -497,6 +497,15 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 	if (pll_7nm->slave)
 		dsi_pll_enable_pll_bias(pll_7nm->slave);
 
+	/*
+	 * The PLL the firmware left locked, with its global clock enabled:
+	 * restarting it or resetting the PHY digital block would stop the link.
+	 */
+	if (pll_7nm->phy->handoff) {
+		pll_7nm->phy->pll_on = true;
+		return 0;
+	}
+
 	/* Start PLL */
 	writel(BIT(0), pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
 
@@ -854,6 +863,16 @@ fail:
 	return ret;
 }
 
+/* Drop the PLL bias reference dsi_pll_7nm_init() took for the firmware. */
+static void dsi_7nm_phy_handoff_end(struct msm_dsi_phy *phy)
+{
+	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(phy->vco_hw);
+
+	dsi_pll_disable_pll_bias(pll_7nm);
+	if (!pll_7nm->pll_enable_cnt)
+		phy->pll_on = false;
+}
+
 static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 {
 	struct platform_device *pdev = phy->pdev;
@@ -873,6 +892,20 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 	spin_lock_init(&pll_7nm->pll_enable_lock);
 
 	pll_7nm->phy = phy;
+
+	/*
+	 * The firmware left this PHY powered for the display it lit, and MDSS
+	 * keeps that display: hold a PLL bias reference for it.  Registering
+	 * the clocks (recalc_rate) and save_state below take and drop the
+	 * bias, and dropping the last reference shuts the PLL down.
+	 */
+	if (msm_handoff_owns(pdev->dev.parent) &&
+	    (readl(phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0) &
+	     DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB)) {
+		pll_7nm->pll_enable_cnt = 1;
+		phy->pll_on = readl(phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL) & BIT(0);
+		phy->handoff = true;
+	}
 
 	ret = pll_7nm_register(pll_7nm, phy->provided_clocks->hws);
 	if (ret) {
@@ -1270,6 +1303,7 @@ const struct msm_dsi_phy_cfg dsi_phy_7nm_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
 	},
 	.min_pll_rate = 600000000UL,
@@ -1291,6 +1325,7 @@ const struct msm_dsi_phy_cfg dsi_phy_7nm_6375_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 	},
 	.min_pll_rate = 600000000UL,
 #ifdef CONFIG_64BIT
@@ -1313,6 +1348,7 @@ const struct msm_dsi_phy_cfg dsi_phy_7nm_8150_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
 	},
 	.min_pll_rate = 1000000000UL,
@@ -1332,6 +1368,7 @@ const struct msm_dsi_phy_cfg dsi_phy_7nm_7280_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 	},
 	.min_pll_rate = 600000000UL,
 #ifdef CONFIG_64BIT
@@ -1354,6 +1391,7 @@ const struct msm_dsi_phy_cfg dsi_phy_5nm_8350_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
 	},
 	.min_pll_rate = 600000000UL,
@@ -1377,6 +1415,7 @@ const struct msm_dsi_phy_cfg dsi_phy_5nm_8450_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
 	},
 	.min_pll_rate = 600000000UL,
@@ -1400,6 +1439,7 @@ const struct msm_dsi_phy_cfg dsi_phy_5nm_8775p_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
 		},
 	.min_pll_rate = 600000000UL,
@@ -1423,6 +1463,7 @@ const struct msm_dsi_phy_cfg dsi_phy_5nm_sar2130p_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
 	},
 	.min_pll_rate = 600000000UL,
@@ -1446,6 +1487,7 @@ const struct msm_dsi_phy_cfg dsi_phy_4nm_milos_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
 	},
 	.min_pll_rate = 600000000UL,
@@ -1469,6 +1511,7 @@ const struct msm_dsi_phy_cfg dsi_phy_4nm_8550_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
 	},
 	.min_pll_rate = 600000000UL,
@@ -1492,6 +1535,7 @@ const struct msm_dsi_phy_cfg dsi_phy_4nm_8650_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
 	},
 	.min_pll_rate = 600000000UL,
@@ -1515,6 +1559,7 @@ const struct msm_dsi_phy_cfg dsi_phy_3nm_8750_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
 	},
 	.min_pll_rate = 600000000UL,
@@ -1538,6 +1583,7 @@ const struct msm_dsi_phy_cfg dsi_phy_3nm_kaanapali_cfgs = {
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.handoff_end = dsi_7nm_phy_handoff_end,
 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
 	},
 	.min_pll_rate = 600000000UL,

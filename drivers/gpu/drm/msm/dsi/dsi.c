@@ -105,6 +105,12 @@ static struct msm_dsi *dsi_init(struct platform_device *pdev)
 	if (ret)
 		goto destroy_dsi;
 
+	/*
+	 * Before the host registers and its panel probes: the link the
+	 * firmware left on, and its panel, are kept for now (msm_handoff).
+	 */
+	msm_dsi->host->firmware_display_kept = msm_dsi_phy_in_handoff(msm_dsi->phy);
+
 	/* Register to dsi manager */
 	ret = msm_dsi_manager_register(msm_dsi);
 	if (ret)
@@ -141,6 +147,20 @@ static int dsi_bind(struct device *dev, struct device *master, void *data)
 	priv->kms->dsi[msm_dsi->id] = msm_dsi;
 
 	return 0;
+}
+
+/* Keep the link the firmware left on, see struct msm_handoff. */
+void msm_dsi_handoff_hold(struct msm_dsi *msm_dsi)
+{
+	if (msm_dsi_phy_in_handoff(msm_dsi->phy))
+		msm_dsi_host_handoff_hold(msm_dsi->host);
+}
+
+/* Hand the link to the normal enable path, which starts it from scratch. */
+void msm_dsi_handoff_release(struct msm_dsi *msm_dsi)
+{
+	msm_dsi_host_handoff_release(msm_dsi->host);
+	msm_dsi_phy_handoff_end(msm_dsi->phy);
 }
 
 static void dsi_unbind(struct device *dev, struct device *master,
