@@ -7,6 +7,7 @@
 #include <linux/err.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/init.h>
+#include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -103,6 +104,8 @@ struct q6apm_dai_rtd {
 	struct q6apm_graph *graph;
 	spinlock_t lock;
 	bool notify_on_drain;
+	struct kthread_worker *period_worker;
+	struct kthread_work period_work;
 };
 
 struct q6apm_dai_data {
@@ -243,6 +246,19 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_playback = {
 	.fifo_size =            0,
 };
 
+static bool q6apm_dai_is_pull_playback(struct q6apm_dai_rtd *prtd)
+{
+	return prtd->substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	       q6apm_is_graph_in_push_pull_mode(prtd->graph);
+}
+
+static void q6apm_dai_period_work(struct kthread_work *work)
+{
+	struct q6apm_dai_rtd *prtd = container_of(work, struct q6apm_dai_rtd, period_work);
+
+	snd_pcm_period_elapsed(prtd->substream);
+}
+
 static void event_handler(uint32_t opcode, uint32_t token, void *payload, void *priv)
 {
 	struct q6apm_dai_rtd *prtd = priv;
@@ -250,7 +266,13 @@ static void event_handler(uint32_t opcode, uint32_t token, void *payload, void *
 
 	switch (opcode) {
 	case APM_CLIENT_EVENT_WATERMARK_EVENT:
-		snd_pcm_period_elapsed(substream);
+		/*
+		 * Events arrive on the packet receive worker, which also delivers
+		 * the replies to graph commands. A trigger waits for such a reply
+		 * with the stream lock held, so take that lock on the stream's own
+		 * worker.
+		 */
+		kthread_queue_work(prtd->period_worker, &prtd->period_work);
 		break;
 	case APM_CLIENT_EVENT_CMD_EOS_DONE:
 		prtd->state = Q6APM_STREAM_STOPPED;
@@ -374,6 +396,9 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
 	prtd->last_pos_index = 0;
 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
 	if (q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
+		/* The DSP rewrites the position once the graph runs again. */
+		if (q6apm_dai_is_pull_playback(prtd))
+			memset(prtd->pos_buffer, 0, sizeof(*prtd->pos_buffer));
 		if (prtd->pcm_size != prtd->push_pull_size) {
 			ret = q6apm_push_pull_config(prtd->graph, prtd->phys, prtd->pos_phys,
 						     prtd->pcm_size);
@@ -418,6 +443,15 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
 	if (ret) {
 		dev_err(dev, "Failed to prepare Graph %d\n", ret);
 		return ret;
+	}
+
+	/*
+	 * A pull-mode graph fetches from the ring as soon as it runs, whatever
+	 * user space has written: start a playback graph only at trigger time.
+	 */
+	if (q6apm_dai_is_pull_playback(prtd)) {
+		prtd->state = Q6APM_STREAM_STOPPED;
+		return 0;
 	}
 
 	ret = q6apm_graph_start(prtd->graph);
@@ -469,20 +503,37 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+	bool pull = q6apm_dai_is_pull_playback(prtd);
 	int ret = 0;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
+		if (pull) {
+			ret = q6apm_graph_start(prtd->graph);
+			if (ret)
+				break;
+			prtd->state = Q6APM_STREAM_RUNNING;
+		}
+		break;
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		break;
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+		if (!pull)
+			break;
+		fallthrough;
 	case SNDRV_PCM_TRIGGER_STOP:
+		/*
+		 * A running pull-mode graph goes on fetching from the ring, stale
+		 * frames included: stop it.
+		 */
+		if (pull)
+			q6apm_graph_stop(prtd->graph);
 		/* TODO support be handled via SoftPause Module */
 		prtd->state = Q6APM_STREAM_STOPPED;
 		prtd->queue_ptr = 0;
 		prtd->last_pos_index = 0;
 		break;
-	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		break;
 	default:
@@ -518,6 +569,7 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 		return -ENOMEM;
 
 	spin_lock_init(&prtd->lock);
+	kthread_init_work(&prtd->period_work, q6apm_dai_period_work);
 	prtd->substream = substream;
 	prtd->graph = q6apm_graph_open(dev, event_handler, prtd, graph_id, substream->stream);
 	if (IS_ERR(prtd->graph)) {
@@ -565,6 +617,17 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 		goto err;
 	}
 
+	if (q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
+		/* Reports watermark events; see event_handler(). */
+		prtd->period_worker = kthread_run_worker(0, "q6apm_pp%d", graph_id);
+		if (IS_ERR(prtd->period_worker)) {
+			ret = PTR_ERR(prtd->period_worker);
+			q6apm_graph_close(prtd->graph);
+			goto err;
+		}
+		sched_set_fifo_low(prtd->period_worker->task);
+	}
+
 	runtime->private_data = prtd;
 	runtime->dma_bytes = pdata->has_reserved_mem ? pdata->reserved_buf_size :
 						       BUFFER_BYTES_MAX;
@@ -577,6 +640,13 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 		size_t buf_max = pdata->has_reserved_mem ? pdata->reserved_buf_size :
 							   BUFFER_BYTES_MAX;
 		void *pos_buffer;
+
+		/*
+		 * A stopped pull-mode graph starts again at the head of the ring,
+		 * not where it left off: no pause, and no resume after suspend.
+		 */
+		if (q6apm_dai_is_pull_playback(prtd))
+			runtime->hw.info &= ~(SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME);
 
 		prtd->pos_phys = prtd->phys + buf_max;
 		pos_buffer = (void *)(substream->dma_buffer.area + buf_max);
@@ -604,6 +674,10 @@ static int q6apm_dai_close(struct snd_soc_component *component,
 
 	q6apm_graph_close(prtd->graph);
 	prtd->graph = NULL;
+	if (prtd->period_worker) {
+		kthread_cancel_work_sync(&prtd->period_work);
+		kthread_destroy_worker(prtd->period_worker);
+	}
 	kfree(prtd);
 	runtime->private_data = NULL;
 
