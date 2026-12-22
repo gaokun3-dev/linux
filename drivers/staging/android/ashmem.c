@@ -362,7 +362,7 @@ static inline vm_flags_t calc_vm_may_flags(unsigned long prot)
 	       _calc_vm_trans(prot, PROT_EXEC,  VM_MAYEXEC);
 }
 
-static int ashmem_vmfile_mmap(struct file *file, struct vm_area_struct *vma)
+static int ashmem_vmfile_mmap_prepare(struct vm_area_desc *desc)
 {
 	/* do not allow to mmap ashmem backing shmem file directly */
 	return -EPERM;
@@ -432,14 +432,16 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 		lockdep_set_class(&inode->i_rwsem, &backing_shmem_inode_class);
 		asma->file = vmfile;
 		/*
-		 * override mmap operation of the vmfile so that it can't be
-		 * remapped which would lead to creation of a new vma with no
-		 * asma permission checks. Have to override get_unmapped_area
-		 * as well to prevent VM_BUG_ON check for f_ops modification.
+		 * Override mmap_prepare of the vmfile so that it can't be
+		 * remapped, which would lead to creation of a new VMA with no
+		 * asma permission checks. Clear mmap as well so the two hooks
+		 * are never set together, and override get_unmapped_area to
+		 * prevent VM_BUG_ON check for f_ops modification.
 		 */
-		if (!vmfile_fops.mmap) {
+		if (!vmfile_fops.mmap_prepare) {
 			vmfile_fops = *vmfile->f_op;
-			vmfile_fops.mmap = ashmem_vmfile_mmap;
+			vmfile_fops.mmap = NULL;
+			vmfile_fops.mmap_prepare = ashmem_vmfile_mmap_prepare;
 			vmfile_fops.get_unmapped_area =
 					ashmem_vmfile_get_unmapped_area;
 		}
@@ -451,14 +453,10 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 	 * XXX - Reworked to use shmem_zero_setup() instead of
 	 * shmem_set_file while we're in staging. -jstultz
 	 */
-	if (vma->vm_flags & VM_SHARED) {
-		ret = shmem_zero_setup(vma);
-		if (ret) {
-			fput(asma->file);
-			goto out;
-		}
-	} else {
-		vma_set_anonymous(vma);
+	ret = shmem_zero_setup(vma);
+	if (ret) {
+		fput(asma->file);
+		goto out;
 	}
 
 	vma_set_file(vma, asma->file);
