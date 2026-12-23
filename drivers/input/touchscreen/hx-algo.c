@@ -1440,6 +1440,15 @@ void hx_detect_peaks(struct hx_algo *algo)
 /* Result: contacts[] filled, then converted to output coords [0, 65535].  */
 /* ======================================================================== */
 
+static inline s32 hx_centroid_weight(const struct hx_algo *algo, s16 sig)
+{
+	s32 gate = algo->baseline_mode ? max_t(s32, algo->baseline_gate, 0) : 0;
+
+	if (sig <= 0)
+		return 0;
+	return sig > gate ? sig - gate : 1;
+}
+
 /*
  * Compute the zone expansion threshold: ~50% of min(peak_threshold, peak_z).
  * Uses integer multiply + shift: base * 0x40 >> 7 ≈ base * 0.5.
@@ -1481,13 +1490,16 @@ static bool hx_expand_single_peak(struct hx_algo *algo, int pi,
 		int r = idx / HX_COLS;
 		int c = idx % HX_COLS;
 		s16 sig = hx_frame_at(algo, r, c);
+		s32 w = hx_centroid_weight(algo, sig);
 		int d;
 
 		area++;
 		sig_sum += sig;
-		w_col += (s64)c * 128 * sig;
-		w_row += (s64)r * 128 * sig;
-		w_total += sig;
+		if (w > 0) {
+			w_col += (s64)c * 128 * w;
+			w_row += (s64)r * 128 * w;
+			w_total += w;
+		}
 
 		for (d = 0; d < 8; d++) {
 			int nr = r + dr[d];
@@ -1548,9 +1560,13 @@ static void hx_local_centroid(struct hx_algo *algo, int pi,
 			sig = hx_frame_at(algo, nr, nc);
 			if (sig <= 0)
 				continue;
-			w_col += (s64)nc * 128 * sig;
-			w_row += (s64)nr * 128 * sig;
-			w_total += sig;
+			{
+				s32 w = hx_centroid_weight(algo, sig);
+
+				w_col += (s64)nc * 128 * w;
+				w_row += (s64)nr * 128 * w;
+				w_total += w;
+			}
 			area++;
 			sig_sum += sig;
 		}
@@ -1720,14 +1736,17 @@ static void hx_split_claim(struct hx_algo *algo, int idx, u8 zid)
 	algo->zone_cells[algo->zone_cell_count++] = idx;
 }
 
-static void hx_split_add(struct hx_zone_unit *u, int r, int c, s16 sig)
+static void hx_split_add(const struct hx_algo *algo, struct hx_zone_unit *u,
+			 int r, int c, s16 sig)
 {
+	s32 w = hx_centroid_weight(algo, sig);
+
 	u->area++;
 	u->sig_sum += sig;
-	if (sig > 0) {
-		u->w_col += (s64)c * 128 * sig;
-		u->w_row += (s64)r * 128 * sig;
-		u->w_total += sig;
+	if (w > 0) {
+		u->w_col += (s64)c * 128 * w;
+		u->w_row += (s64)r * 128 * w;
+		u->w_total += w;
 	}
 }
 
@@ -1742,7 +1761,7 @@ static void hx_split_flood(struct hx_algo *algo, int pi)
 	u->thold = hx_zone_thold(algo->peak_threshold, pk->z);
 	u->peaks[u->n_peaks++] = pi;
 	hx_split_claim(algo, seed, zid);
-	hx_split_add(u, pk->r, pk->c, pk->z);
+	hx_split_add(algo, u, pk->r, pk->c, pk->z);
 	algo->bfs_queue[tail++] = seed;
 
 	while (head != tail) {
@@ -1761,7 +1780,7 @@ static void hx_split_flood(struct hx_algo *algo, int pi)
 			sig = algo->frame[nr][nc];
 			if (sig >= u->thold) {
 				hx_split_claim(algo, ni, zid);
-				hx_split_add(u, nr, nc, sig);
+				hx_split_add(algo, u, nr, nc, sig);
 				algo->bfs_queue[tail++] = ni;
 			} else if (sig > 0) {
 				hx_split_claim(algo, ni, zid);
@@ -1973,15 +1992,17 @@ static void hx_split_partition(struct hx_algo *algo, int pi)
 	for (i = 0; i < HX_PIXELS; i++) {
 		u8 owner = algo->split_owner[i];
 		s16 sig = algo->frame[i / HX_COLS][i % HX_COLS];
+		s32 w;
 
 		if (!owner || sig < u->thold)
 			continue;
+		w = hx_centroid_weight(algo, sig);
 		part[owner - 1].area++;
 		part[owner - 1].sig_sum += sig;
-		if (sig > 0) {
-			part[owner - 1].w_col += (s64)(i % HX_COLS) * 128 * sig;
-			part[owner - 1].w_row += (s64)(i / HX_COLS) * 128 * sig;
-			part[owner - 1].w_total += sig;
+		if (w > 0) {
+			part[owner - 1].w_col += (s64)(i % HX_COLS) * 128 * w;
+			part[owner - 1].w_row += (s64)(i / HX_COLS) * 128 * w;
+			part[owner - 1].w_total += w;
 		}
 	}
 
