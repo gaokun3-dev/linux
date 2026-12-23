@@ -31,6 +31,9 @@
 /* Peaks one zone can hold when zone_split partitions it. */
 #define HX_SPLIT_PEAKS 16
 
+/* Localized flat-blob merge hold slots. */
+#define HX_MERGE_HOLD_SLOTS 4
+
 /*
  * Upper limits of the hand_* tunables; sysfs rejects larger values.
  * hand_age saturates at U8_MAX, which reads as "not hand", so the hold has
@@ -49,6 +52,7 @@
  * @c:          column in the grid
  * @z:          signal value at the peak
  * @nbr_sum:    sum of all 8-neighbour signals (used for Z8 filter)
+ * @nbr_cnt:    count of in-bounds 8-neighbours (8 interior, 5 edge, 3 corner)
  * @zone_area:  area of the macro-zone this peak belongs to
  * @zone_id:    hx_macro_zone::id of that zone
  */
@@ -57,8 +61,15 @@ struct hx_peak {
 	u8  c;
 	s16 z;
 	s32 nbr_sum;
+	u8  nbr_cnt;
 	u16 zone_area;
 	u8  zone_id;
+};
+
+struct hx_merge_hold {
+	u8 r;
+	u8 c;
+	u8 ttl;
 };
 
 /**
@@ -341,6 +352,7 @@ struct hx_algo {
 	u8   peak_merge_radius;    /* drop the weaker of two peaks this
 				    * close with a shallow dip between
 				    * them (0 = off)                      */
+	struct hx_merge_hold peak_merge_holds[HX_MERGE_HOLD_SLOTS];
 	u8   min_area;             /* minimum zone area for a peak         */
 	s16  peak_threshold;       /* minimum peak signal                  */
 	u16  iso_nbr_ratio_q8;     /* isolated-spike gate: keep a peak only
