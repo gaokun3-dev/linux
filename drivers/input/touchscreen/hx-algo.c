@@ -2154,64 +2154,28 @@ static void hx_split_close(struct hx_algo *algo)
 		algo->split_mask[algo->split_cand[i]] = 0;
 }
 
-/*
- * Priority-flood keys: signal first, then the lower owner, then the lower
- * cell index, so the order matches the service's exactly.
- */
-static inline u32 hx_split_key(s16 sig, u8 owner, int idx)
-{
-	return ((u32)(sig + 32768) << 16) | ((u32)(16 - owner) << 12) |
-	       (u32)(4095 - idx);
-}
-
-static void hx_split_push(struct hx_algo *algo, u16 *n, u32 key)
-{
-	u32 *h = algo->split_heap;
-	u16 i = (*n)++;
-
-	while (i > 0 && h[(i - 1) / 2] < key) {
-		h[i] = h[(i - 1) / 2];
-		i = (i - 1) / 2;
-	}
-	h[i] = key;
-}
-
-static u32 hx_split_pop(struct hx_algo *algo, u16 *n)
-{
-	u32 *h = algo->split_heap;
-	u32 top = h[0], last = h[--(*n)];
-	u16 i = 0;
-
-	for (;;) {
-		u16 l = 2 * i + 1, r = l + 1, big = i;
-		u32 v = last;
-
-		if (l < *n && h[l] > v) {
-			big = l;
-			v = h[l];
-		}
-		if (r < *n && h[r] > v)
-			big = r;
-		if (big == i)
-			break;
-		h[i] = h[big];
-		i = big;
-	}
-	if (*n)
-		h[i] = last;
-	return top;
-}
+/* Q10 exp(-d^2 / (2 * sigma^2)) with sigma = 0.85 cells, indexed by d^2 in Q3. */
+static const u16 hx_gauss_lut[64] = {
+	1024, 939, 861, 790, 724, 664, 609, 559,
+	 513, 470, 431, 395, 363, 333, 305, 280,
+	 257, 235, 216, 198, 182, 167, 153, 140,
+	 129, 118, 108,  99,  91,  83,  76,  70,
+	  64,  59,  54,  50,  46,  42,  38,  35,
+	  32,  30,  27,  25,  23,  21,  19,  18,
+	  16,  15,  14,  12,  11,  10,  10,   9,
+	   8,   7,   7,   6,   6,   5,   5,   4,
+};
 
 static void hx_split_contact(struct hx_algo *algo, int pi, s64 w_col,
-			     s64 w_row, s32 w_total, u16 area, s32 sig_sum)
+			     s64 w_row, s64 w_total, u16 area, s32 sig_sum)
 {
 	const struct hx_peak *pk = &algo->peaks[pi];
 	struct hx_contact ct;
 	u8 k, weakest = 0;
 
 	if (w_total > 0) {
-		ct.x = (s32)(w_col * 2 / w_total) + 0x80;
-		ct.y = (s32)(w_row * 2 / w_total) + 0x80;
+		ct.x = (s32)div64_u64((u64)w_col * 2, (u64)w_total) + 0x80;
+		ct.y = (s32)div64_u64((u64)w_row * 2, (u64)w_total) + 0x80;
 	} else {
 		ct.x = pk->c * 256 + 128;
 		ct.y = pk->r * 256 + 128;
@@ -2235,18 +2199,31 @@ static void hx_split_contact(struct hx_algo *algo, int pi, s64 w_col,
 		algo->contacts[weakest] = ct;
 }
 
+/*
+ * Soft Gaussian-mixture partition of a multi-peak zone.
+ *
+ * Winner-take-all priority-flood partitioning flips shared saddle cells 100%
+ * between adjacent fingers whenever one peak briefly edges above the other or
+ * hops to a neighbouring grid cell, kicking both centroids sideways at once.
+ * Sharing each cell's soft-gate weight across the zone's peaks by Gaussian
+ * responsibility and iterating continuous subpixel centres removes both jumps
+ * with zero added temporal lag.  Component amplitudes stay anchored to each
+ * peak's soft-gate height so a large thumb cannot collapse an adjacent light
+ * fingertip through volume feedback.
+ */
 static void hx_split_partition(struct hx_algo *algo, int pi)
 {
 	const struct hx_zone_unit *u = &algo->units[pi];
 	struct {
-		s64 w_col, w_row;
-		s32 w_total, sig_sum;
-		u16 area;
+		s64 w_col, w_row, w_total;
+		s32 sig_sum, area_q8;
+		s32 mr, mc;      /* Q8 grid centre */
+		s32 amp;         /* peak soft-gate weight */
 		u8  peak;
 	} part[HX_SPLIT_PEAKS] = { };
 	u8 zid = pi + 1, n = 0, j;
-	u16 heap_n = 0;
-	int i;
+	u16 npix = 0, p;
+	int i, it;
 
 	memset(algo->split_owner, 0, sizeof(algo->split_owner));
 	for (j = 0; j < u->n_peaks; j++) {
@@ -2255,53 +2232,121 @@ static void hx_split_partition(struct hx_algo *algo, int pi)
 
 		if (algo->zone_map[idx] != zid || algo->split_owner[idx])
 			continue;
+		algo->split_owner[idx] = 1;
 		part[n].peak = u->peaks[j];
-		algo->split_owner[idx] = ++n;
-		hx_split_push(algo, &heap_n, hx_split_key(pk->z, n, idx));
+		part[n].mr = (s32)pk->r << 8;
+		part[n].mc = (s32)pk->c << 8;
+		part[n].amp = max_t(s32, hx_centroid_weight(algo, pk->z), 1);
+		n++;
+	}
+	if (!n)
+		return;
+	if (n == 1) {
+		hx_split_contact(algo, part[0].peak, u->w_col, u->w_row,
+				 u->w_total, u->area, u->sig_sum);
+		return;
 	}
 
-	while (heap_n) {
-		u32 key = hx_split_pop(algo, &heap_n);
-		int idx = 4095 - (key & 0xfff);
-		u8 owner = 16 - ((key >> 12) & 0xf);
-		int r = idx / HX_COLS, c = idx % HX_COLS, d;
-
-		for (d = 0; d < 8; d++) {
-			int nr = r + hx_dr[d], nc = c + hx_dc[d], ni;
-
-			if (nr < 0 || nr >= HX_ROWS || nc < 0 || nc >= HX_COLS)
-				continue;
-			ni = nr * HX_COLS + nc;
-			if (algo->zone_map[ni] != zid || algo->split_owner[ni])
-				continue;
-			algo->split_owner[ni] = owner;
-			hx_split_push(algo, &heap_n,
-				      hx_split_key(algo->frame[nr][nc], owner, ni));
-		}
-	}
-
+	/* Reuse bfs_queue[] (idle during partition) to list this zone's cells. */
 	for (i = 0; i < HX_PIXELS; i++) {
-		u8 owner = algo->split_owner[i];
-		s16 sig = algo->frame[i / HX_COLS][i % HX_COLS];
-		s32 w;
+		if (algo->zone_map[i] == zid &&
+		    algo->frame[i / HX_COLS][i % HX_COLS] >= u->thold)
+			algo->bfs_queue[npix++] = i;
+	}
+	if (!npix)
+		return;
 
-		if (!owner || sig < u->thold)
-			continue;
-		w = hx_centroid_weight(algo, sig);
-		part[owner - 1].area++;
-		part[owner - 1].sig_sum += sig;
-		if (w > 0) {
-			part[owner - 1].w_col += (s64)(i % HX_COLS) * 128 * w;
-			part[owner - 1].w_row += (s64)(i / HX_COLS) * 128 * w;
-			part[owner - 1].w_total += w;
+	for (it = 0; it < 3; it++) {
+		bool last = (it == 2);
+
+		for (j = 0; j < n; j++) {
+			part[j].w_col = 0;
+			part[j].w_row = 0;
+			part[j].w_total = 0;
+			if (last) {
+				part[j].sig_sum = 0;
+				part[j].area_q8 = 0;
+			}
+		}
+
+		for (p = 0; p < npix; p++) {
+			int idx = algo->bfs_queue[p];
+			int r = idx / HX_COLS, c = idx % HX_COLS;
+			s16 sig = algo->frame[r][c];
+			s32 w = hx_centroid_weight(algo, sig);
+			u64 resp[HX_SPLIT_PEAKS];
+			u64 sum_resp = 0;
+			u8 best_k = 0;
+			s64 best_d2 = LLONG_MAX;
+
+			for (j = 0; j < n; j++) {
+				s64 dr = ((s64)r << 8) - part[j].mr;
+				s64 dc = ((s64)c << 8) - part[j].mc;
+				s64 d2 = dr * dr + dc * dc;
+				u32 d2_q3 = (u32)(d2 >> 13);
+				u32 g = d2_q3 < 64 ? hx_gauss_lut[d2_q3] : 0;
+
+				if (d2 < best_d2) {
+					best_d2 = d2;
+					best_k = j;
+				}
+				resp[j] = (u64)g * (u32)part[j].amp;
+				sum_resp += resp[j];
+			}
+			if (!sum_resp) {
+				resp[best_k] = 1;
+				sum_resp = 1;
+			}
+
+			for (j = 0; j < n; j++) {
+				u32 share_q12;
+				s64 wk_q4;
+
+				if (!resp[j])
+					continue;
+				share_q12 = (u32)div64_u64(resp[j] << 12, sum_resp);
+				wk_q4 = ((s64)w * share_q12 + 128) >> 8;
+				if (wk_q4 > 0) {
+					part[j].w_col += (s64)c * 128 * wk_q4;
+					part[j].w_row += (s64)r * 128 * wk_q4;
+					part[j].w_total += wk_q4;
+				}
+				if (last) {
+					part[j].sig_sum +=
+						(s32)(((s64)sig * share_q12 + 2048) >> 12);
+					part[j].area_q8 += (s32)(share_q12 >> 4);
+				}
+			}
+		}
+
+		if (!last) {
+			for (j = 0; j < n; j++) {
+				const struct hx_peak *pk = &algo->peaks[part[j].peak];
+				s32 pr = (s32)pk->r << 8;
+				s32 pc = (s32)pk->c << 8;
+
+				if (part[j].w_total <= 0)
+					continue;
+				part[j].mr = clamp_t(s32,
+					(s32)div64_u64((u64)part[j].w_row * 2,
+						       (u64)part[j].w_total),
+					pr - 384, pr + 384);
+				part[j].mc = clamp_t(s32,
+					(s32)div64_u64((u64)part[j].w_col * 2,
+						       (u64)part[j].w_total),
+					pc - 384, pc + 384);
+			}
 		}
 	}
 
-	for (j = 0; j < n; j++)
-		if (part[j].area)
+	for (j = 0; j < n; j++) {
+		u16 area = (u16)max_t(s32, (part[j].area_q8 + 128) >> 8, 1);
+
+		if (part[j].w_total > 0)
 			hx_split_contact(algo, part[j].peak, part[j].w_col,
 					 part[j].w_row, part[j].w_total,
-					 part[j].area, part[j].sig_sum);
+					 area, part[j].sig_sum);
+	}
 }
 
 static void hx_split_resolve(struct hx_algo *algo)

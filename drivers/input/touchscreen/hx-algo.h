@@ -294,8 +294,7 @@ struct hx_algo {
 	u8  split_mask[HX_PIXELS];     /* dilation candidate already listed  */
 	u16 split_cand[HX_PIXELS];     /* dilation candidates                */
 	u16 split_new[HX_PIXELS];      /* cells the dilation added           */
-	u8  split_owner[HX_PIXELS];    /* partition owner, 1-based           */
-	u32 split_heap[HX_PIXELS];     /* priority flood, packed keys        */
+	u8  split_owner[HX_PIXELS];    /* partition seed dedup flags         */
 
 	/* ---- Detection results ---- */
 	struct hx_macro_zone zones[HX_MAX_ZONES];
