@@ -45,6 +45,9 @@ MODULE_PARM_DESC(disable_pressure, "Disable ABS_MT_TOUCH_MAJOR and ABS_MT_PRESSU
 #define HIMAX_MAX_RX					60U
 /* Axis resolution in units per millimetre; see himax_input_dev_config(). */
 #define HX_RES_UNITS_PER_MM				10
+#define HX_RES_UNITS_PER_MM_10X				96
+#define HX_SUBPX10_SIZE_X				25600U
+#define HX_SUBPX10_SIZE_Y				16000U
 #define HIMAX_MAX_TX					40U
 #define HIMAX_HX83121A_SAFE_MODE_PASSWORD		0x9527
 /* FIXME: this is for hx83120j, ~4928 for hx83121a 40 * 60 * 2 + 128 */
@@ -728,6 +731,18 @@ static int himax_input_dev_config(struct himax_ts_data *ts)
 		dev_info(ts->dev, "pressure/touch_major axes disabled by module parameter\n");
 	}
 	touchscreen_parse_properties(ts->input_dev, true, &ts->props);
+	if (ts->props.max_x == HX_SUBPX10_SIZE_X - 1 &&
+	    ts->props.max_y == HX_SUBPX10_SIZE_Y - 1) {
+		hx_algo_set_coord_scale(ts->algo, 10);
+		input_abs_set_res(ts->input_dev, ABS_MT_POSITION_X,
+				  HX_RES_UNITS_PER_MM_10X);
+		input_abs_set_res(ts->input_dev, ABS_MT_POSITION_Y,
+				  HX_RES_UNITS_PER_MM_10X);
+		if (!disable_pressure)
+			input_set_abs_params(ts->input_dev, ABS_MT_TOUCH_MAJOR,
+					     0, 255 * ts->algo->coord_scale,
+					     0, 0);
+	}
 
 	ret = input_mt_init_slots(ts->input_dev, HIMAX_MAX_TOUCH,
 				  INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
@@ -1181,6 +1196,15 @@ HX_ALGO_ATTR_BOOL_RW(track_active_guard);
 HX_ALGO_ATTR_U8_RW(track_start_debounce);
 HX_ALGO_ATTR_S32_RW(track_jump_dist2);
 
+static ssize_t coord_scale_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct himax_ts_data *ts = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", ts->algo->coord_scale);
+}
+static DEVICE_ATTR_RO(coord_scale);
+
 /*
  * Per-stage counters.  Read unlocked on purpose: the only writer is the
  * IRQ thread, a snapshot torn across fields costs nothing for diagnostics,
@@ -1334,6 +1358,7 @@ static struct attribute *hx_algo_attrs[] = {
 	&dev_attr_track_filter_beta.attr,
 	&dev_attr_track_filter_dcutoff.attr,
 	&dev_attr_idle_ms.attr,
+	&dev_attr_coord_scale.attr,
 	&dev_attr_stats.attr,
 	&dev_attr_contacts_log.attr,
 	NULL,
@@ -1765,13 +1790,21 @@ static void himax_report_tracked_state(struct himax_ts_data *ts, bool report_on)
 		hx_track_report_pos(ts->algo, &ts->algo->tracks[i], &x, &y);
 		touchscreen_report_pos(ts->input_dev, &ts->props, x, y, true);
 		if (!disable_pressure) {
+			s32 scale = ts->algo->coord_scale ?: 1;
+
 			if (ts->algo->pressure_enabled) {
-				input_report_abs(ts->input_dev, ABS_MT_TOUCH_MAJOR,
-						 min_t(s32, int_sqrt(ts->algo->tracks[i].signal_sum >> 4) * 4, 255));
+				u32 sig = ts->algo->tracks[i].signal_sum;
+				s32 major = min_t(s32, int_sqrt(sig >> 4) * 4,
+						  255);
+
+				input_report_abs(ts->input_dev,
+						 ABS_MT_TOUCH_MAJOR,
+						 major * scale);
 				input_report_abs(ts->input_dev, ABS_MT_PRESSURE,
 						 clamp_t(s32, ts->algo->tracks[i].signal_sum >> 2, 0, 4095));
 			} else {
-				input_report_abs(ts->input_dev, ABS_MT_TOUCH_MAJOR, 1);
+				input_report_abs(ts->input_dev,
+						 ABS_MT_TOUCH_MAJOR, scale);
 				input_report_abs(ts->input_dev, ABS_MT_PRESSURE, 4095);
 			}
 		}

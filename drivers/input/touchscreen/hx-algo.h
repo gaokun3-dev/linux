@@ -323,6 +323,7 @@ struct hx_algo {
 	struct hx_track tracks[HIMAX_MAX_TOUCH];
 	bool touch_active;
 	u8   touch_start_frames;
+	u8   coord_scale;          /* output scale: 1 (1 px) or 10 (0.1 px) */
 
 	/* ---- Hand map (hx_hand_update / hx_hand_filter) ---- */
 	u8   hand_age[HX_PIXELS];  /* frames since the cell was hand; 255 = not */
@@ -440,6 +441,7 @@ struct hx_algo {
 /* ---- Public API ---- */
 
 void hx_algo_init_defaults(struct hx_algo *algo);
+void hx_algo_set_coord_scale(struct hx_algo *algo, u8 scale);
 
 /* Phase 1: preprocessing (baseline subtraction, CMF, IIR) */
 void hx_preprocess_frame(struct hx_algo *algo, const u16 *raw);
