@@ -296,6 +296,16 @@ struct hx_algo {
 	u16 split_new[HX_PIXELS];      /* cells the dilation added           */
 	u8  split_owner[HX_PIXELS];    /* partition seed dedup flags         */
 
+	/* ---- Hungarian matcher scratch ---- */
+	struct input_mt_pos contacts_pos_tmp[HIMAX_MAX_TOUCH];
+	s64 hung_cost[HIMAX_MAX_TOUCH][HIMAX_MAX_TOUCH * 2];
+	s64 hung_u[HIMAX_MAX_TOUCH + 1];
+	s64 hung_v[HIMAX_MAX_TOUCH * 2 + 1];
+	s64 hung_minv[HIMAX_MAX_TOUCH * 2 + 1];
+	u8  hung_p[HIMAX_MAX_TOUCH * 2 + 1];
+	u8  hung_way[HIMAX_MAX_TOUCH * 2 + 1];
+	bool hung_used[HIMAX_MAX_TOUCH * 2 + 1];
+
 	/* ---- Detection results ---- */
 	struct hx_macro_zone zones[HX_MAX_ZONES];
 	u8   zone_count;
