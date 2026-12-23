@@ -687,6 +687,74 @@ void hx_detect_macro_zones(struct hx_algo *algo)
 /* Rule 4: area >= 10 && aspect-ratio >= 4:1           (elongated shape)   */
 /* ======================================================================== */
 
+/*
+ * Two or more close fingers merged at the low macro_threshold can trip the
+ * macro-zone area, signal, or aspect-ratio palm rules, whereas their
+ * high-signal cores (>= max(1000, zmax/2)) remain separate fingertip-sized
+ * islands (<= 20 cells each).  A real palm has a single broad core.
+ */
+static bool hx_zone_is_multi_finger(struct hx_algo *algo,
+				    const struct hx_macro_zone *z)
+{
+	static const int dr[] = {-1, -1, -1, 0, 0, 1, 1, 1};
+	static const int dc[] = {-1,  0,  1, -1, 1, -1, 0, 1};
+	u16 pi, ncomp = 0, max_core = 0;
+	s16 zmax = 0, thr;
+
+	if (z->area > HX_ZONE_PX_MAX)
+		return false;
+	for (pi = 0; pi < z->area; pi++) {
+		int idx = z->pixels[pi];
+		s16 v = algo->frame[idx / HX_COLS][idx % HX_COLS];
+
+		if (v > zmax)
+			zmax = v;
+	}
+	thr = max_t(s16, 1000, zmax >> 1);
+
+	memset(algo->zone_map, 0, sizeof(algo->zone_map));
+	for (pi = 0; pi < z->area; pi++) {
+		int idx = z->pixels[pi];
+
+		if (algo->frame[idx / HX_COLS][idx % HX_COLS] >= thr)
+			algo->zone_map[idx] = 1;
+	}
+	for (pi = 0; pi < z->area; pi++) {
+		int seed = z->pixels[pi];
+		u16 head = 0, tail = 0, cnt = 0;
+
+		if (algo->zone_map[seed] != 1)
+			continue;
+		ncomp++;
+		algo->zone_map[seed] = 2;
+		algo->bfs_queue[tail++] = seed;
+		while (head != tail) {
+			int ci = algo->bfs_queue[head++];
+			int cr = ci / HX_COLS, cc = ci % HX_COLS, d;
+
+			cnt++;
+			for (d = 0; d < 8; d++) {
+				int nr = cr + dr[d], nc = cc + dc[d], ni;
+
+				if (nr < 0 || nr >= HX_ROWS ||
+				    nc < 0 || nc >= HX_COLS)
+					continue;
+				ni = nr * HX_COLS + nc;
+				if (algo->zone_map[ni] != 1)
+					continue;
+				algo->zone_map[ni] = 2;
+				algo->bfs_queue[tail++] = ni;
+			}
+		}
+		if (cnt > max_core)
+			max_core = cnt;
+	}
+	for (pi = 0; pi < z->area; pi++)
+		algo->zone_map[z->pixels[pi]] = 0;
+
+	return ncomp >= 2 && max_core <= 20;
+}
+
 void hx_reject_palms(struct hx_algo *algo)
 {
 	u8 i;
@@ -742,6 +810,15 @@ void hx_reject_palms(struct hx_algo *algo)
 		}
 
 next:
+		if (reject) {
+			bool low_density = z->area >= 20 &&
+				z->signal_sum < (s32)algo->palm_density_low * z->area;
+
+			if (!low_density && hx_zone_is_multi_finger(algo, z)) {
+				reject = false;
+				rule = 0;
+			}
+		}
 		z->is_palm   = reject;
 		z->palm_rule = rule;
 		if (reject)
