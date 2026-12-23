@@ -754,6 +754,8 @@ static void himax_release_all_touches(struct himax_ts_data *ts)
 		ts->algo->base_prev_finger = false;
 		ts->algo->base_had_freeze = false;
 		memset(ts->algo->base_hold, 0, sizeof(ts->algo->base_hold));
+		memset(ts->algo->peak_merge_holds, 0,
+		       sizeof(ts->algo->peak_merge_holds));
 		hx_hand_reset(ts->algo);
 	}
 

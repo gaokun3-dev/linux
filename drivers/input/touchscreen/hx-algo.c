@@ -58,7 +58,8 @@ void hx_algo_init_defaults(struct hx_algo *algo)
 	algo->peak_threshold     = 280;
 	algo->peak_edge_threshold = 300;
 	algo->peak_drift_limit   = 1000;
-	algo->peak_merge_radius  = 2;
+	algo->peak_merge_radius  = 5;
+	memset(algo->peak_merge_holds, 0, sizeof(algo->peak_merge_holds));
 	algo->min_area           = 2;
 	algo->iso_nbr_ratio_q8   = 8;    /* legacy (z >> 5) behaviour  */
 	algo->edge_min_area      = 1;    /* legacy: border cell exempt */
@@ -935,10 +936,15 @@ static bool hx_near_palm(const struct hx_algo *algo, int r, int c)
 }
 
 /* Grid cell under a track; inverse of the mapping in hx_expand_and_resolve(). */
+static void hx_track_cell_xy(s32 x, s32 y, int *r, int *c)
+{
+	*c = clamp_t(int, (x * 6) >> 8, 0, HX_COLS - 1);
+	*r = clamp_t(int, ((y * 32) / 5) >> 8, 0, HX_ROWS - 1);
+}
+
 static void hx_track_cell(const struct hx_track *trk, int *r, int *c)
 {
-	*c = clamp_t(int, (trk->x * 6) >> 8, 0, HX_COLS - 1);
-	*r = clamp_t(int, ((trk->y * 32) / 5) >> 8, 0, HX_ROWS - 1);
+	hx_track_cell_xy(trk->x, trk->y, r, c);
 }
 
 /*
@@ -1217,8 +1223,9 @@ static void hx_insert_peak(struct hx_algo *algo, const struct hx_peak *p)
 }
 
 /*
- * Highest cell strictly between two peaks along the line joining them;
- * within peak_merge_radius there is at most one.
+ * Highest cell strictly between two peaks along the line joining them.
+ * Knight's-move pairs (2x1) share two 8-connected bridge cells; take the
+ * stronger one so ridge height does not depend on scan order.
  */
 static s16 hx_saddle(const struct hx_algo *algo, const struct hx_peak *a,
 		     const struct hx_peak *b)
@@ -1227,6 +1234,19 @@ static s16 hx_saddle(const struct hx_algo *algo, const struct hx_peak *a,
 	int steps = max(abs(dr), abs(dc));
 	s16 saddle = 0;
 	int k;
+
+	if (abs(dr) == 2 && abs(dc) == 1) {
+		int rm = (a->r + b->r) / 2;
+
+		return max(hx_frame_at(algo, rm, a->c),
+			   hx_frame_at(algo, rm, b->c));
+	}
+	if (abs(dr) == 1 && abs(dc) == 2) {
+		int cm = (a->c + b->c) / 2;
+
+		return max(hx_frame_at(algo, a->r, cm),
+			   hx_frame_at(algo, b->r, cm));
+	}
 
 	for (k = 1; k < steps; k++) {
 		int nr = a->r + DIV_ROUND_CLOSEST(dr * k, steps);
@@ -1239,20 +1259,166 @@ static s16 hx_saddle(const struct hx_algo *algo, const struct hx_peak *a,
 	return saddle;
 }
 
+/* Lowest cell strictly along the straight line between two peaks. */
+static s16 hx_valley(const struct hx_algo *algo, const struct hx_peak *a,
+		     const struct hx_peak *b)
+{
+	int dr = b->r - a->r, dc = b->c - a->c;
+	int steps = max(abs(dr), abs(dc));
+	s16 lo = S16_MAX;
+	int k;
+
+	for (k = 1; k < steps; k++) {
+		int nr = a->r + DIV_ROUND_CLOSEST(dr * k, steps);
+		int nc = a->c + DIV_ROUND_CLOSEST(dc * k, steps);
+
+		if ((nr == a->r && nc == a->c) || (nr == b->r && nc == b->c))
+			continue;
+		lo = min(lo, hx_frame_at(algo, nr, nc));
+	}
+	return lo == S16_MAX ? 0 : lo;
+}
+
 /*
- * Two peaks of one zone within peak_merge_radius cells, with no real dip
- * between them (the cell between is within max(80, 8%) of the weaker one),
- * are one flat contact: drop the weaker.  Without this a pad pressed flat
- * shows two maxima and arrives as two pointers.
+ * True when peaks @ia and @ib can be assigned to two distinct established
+ * tracks (Hall's 2-matching condition, slot-order independent).  A track only
+ * covers a peak when it lies within max_d cells (current or velocity-predicted)
+ * and no other surviving peak is strictly closer to that track, preventing an
+ * unrelated nearby finger from protecting a split thumb lobe.
+ */
+static bool hx_pair_on_two_tracks(const struct hx_algo *algo,
+				  u8 ia, u8 ib, const bool *drop)
+{
+	const struct hx_peak *a = &algo->peaks[ia];
+	const struct hx_peak *b = &algo->peaks[ib];
+	int ca = 0, cb = 0, cab = 0;
+	u8 i, k;
+
+	for (i = 0; i < HIMAX_MAX_TOUCH; i++) {
+		const struct hx_track *trk = &algo->tracks[i];
+		int tr, tc, pr, pc, da, db, d_other = 99;
+		int max_d;
+		bool cov_a, cov_b;
+
+		if (!trk->active || trk->palm || trk->debounce ||
+		    trk->age < 2)
+			continue;
+		hx_track_cell(trk, &tr, &tc);
+		hx_track_cell_xy(trk->x + trk->vx, trk->y + trk->vy, &pr, &pc);
+
+		da = min(max(abs(tr - a->r), abs(tc - a->c)),
+			 max(abs(pr - a->r), abs(pc - a->c)));
+		db = min(max(abs(tr - b->r), abs(tc - b->c)),
+			 max(abs(pr - b->r), abs(pc - b->c)));
+		max_d = trk->missed ? 2 : 3;
+		if (da > max_d && db > max_d)
+			continue;
+
+		for (k = 0; k < algo->peak_count; k++) {
+			const struct hx_peak *pk;
+			int dk;
+
+			if (k == ia || k == ib || drop[k])
+				continue;
+			pk = &algo->peaks[k];
+			dk = min(max(abs(tr - pk->r), abs(tc - pk->c)),
+				 max(abs(pr - pk->r), abs(pc - pk->c)));
+			if (dk < d_other)
+				d_other = dk;
+		}
+
+		cov_a = da <= max_d && da <= d_other;
+		cov_b = db <= max_d && db <= d_other;
+		if (cov_a)
+			ca++;
+		if (cov_b)
+			cb++;
+		if (cov_a || cov_b)
+			cab++;
+	}
+	return ca >= 1 && cb >= 1 && cab >= 2;
+}
+
+/* Scale a border or corner peak's neighbour sum to an 8-neighbour equivalent. */
+static s32 hx_peak_eff_nbr(const struct hx_peak *pk)
+{
+	if (pk->nbr_cnt > 0 && pk->nbr_cnt < 8)
+		return pk->nbr_sum * 8 / pk->nbr_cnt;
+	return pk->nbr_sum;
+}
+
+static bool hx_merge_hold_near(const struct hx_algo *algo, int r, int c)
+{
+	int k;
+
+	for (k = 0; k < HX_MERGE_HOLD_SLOTS; k++) {
+		const struct hx_merge_hold *h = &algo->peak_merge_holds[k];
+
+		if (h->ttl && max(abs(r - h->r), abs(c - h->c)) <= 5)
+			return true;
+	}
+	return false;
+}
+
+static void hx_merge_hold_decay(struct hx_algo *algo)
+{
+	int k;
+
+	for (k = 0; k < HX_MERGE_HOLD_SLOTS; k++)
+		if (algo->peak_merge_holds[k].ttl)
+			algo->peak_merge_holds[k].ttl--;
+}
+
+static void hx_merge_hold_set(struct hx_algo *algo, u8 r, u8 c)
+{
+	int k, slot = -1, best_d = 6, min_ttl_slot = 0;
+
+	for (k = 0; k < HX_MERGE_HOLD_SLOTS; k++) {
+		struct hx_merge_hold *h = &algo->peak_merge_holds[k];
+
+		if (h->ttl) {
+			int d = max(abs((int)r - h->r), abs((int)c - h->c));
+
+			if (d < best_d) {
+				best_d = d;
+				slot = k;
+			}
+		}
+		if (h->ttl < algo->peak_merge_holds[min_ttl_slot].ttl)
+			min_ttl_slot = k;
+	}
+	if (slot < 0)
+		slot = min_ttl_slot;
+	algo->peak_merge_holds[slot].r = r;
+	algo->peak_merge_holds[slot].c = c;
+	algo->peak_merge_holds[slot].ttl = 6;
+}
+
+/*
+ * Merge split lobes of one finger or flat thumb while keeping close distinct
+ * fingers separate.  Pairs backed by two established tracks are left alone,
+ * and distant pairs (3..5 cells) separated by a deep (>50%) valley are never
+ * merged.  Within 2 cells, shallow dips (<20%) merge directly; within 4 cells,
+ * broad flat-blob lobes merge using an empirically calibrated normalised
+ * 8-neighbour ratio against ridge-max hx_saddle() and hold locally (within 5
+ * cells of the merge midpoint) for up to 6 frames across brief transitions.
  */
 static void hx_merge_close_peaks(struct hx_algo *algo)
 {
 	bool drop[HX_MAX_PEAKS] = { false };
+	u8 hit_r[HX_MERGE_HOLD_SLOTS], hit_c[HX_MERGE_HOLD_SLOTS];
+	int n_hits = 0, k;
 	int r = algo->peak_merge_radius;
 	u8 i, j, dst = 0;
 
-	if (!r || algo->peak_count < 2)
+	if (!r || algo->peak_count == 0) {
+		memset(algo->peak_merge_holds, 0, sizeof(algo->peak_merge_holds));
 		return;
+	}
+	if (algo->peak_count < 2) {
+		hx_merge_hold_decay(algo);
+		return;
+	}
 
 	for (i = 0; i < algo->peak_count; i++) {
 		const struct hx_peak *a = &algo->peaks[i];
@@ -1261,22 +1427,62 @@ static void hx_merge_close_peaks(struct hx_algo *algo)
 			continue;
 		for (j = i + 1; j < algo->peak_count; j++) {
 			const struct hx_peak *b = &algo->peaks[j];
-			u8 weak;
-			s16 need;
+			u8 weak, dist, mr, mc;
+			s16 weak_z, saddle, need;
+			bool flat_blob = false, shallow = false, hold_active;
 
 			if (drop[j] || a->zone_id != b->zone_id)
 				continue;
-			if (max(abs(a->r - b->r), abs(a->c - b->c)) > r)
+			dist = max(abs(a->r - b->r), abs(a->c - b->c));
+			if (dist > r)
 				continue;
 			weak = a->z <= b->z ? i : j;
-			need = max_t(s16, 80, algo->peaks[weak].z * 8 / 100);
-			if (algo->peaks[weak].z - hx_saddle(algo, a, b) < need) {
+			weak_z = max_t(s16, 1, algo->peaks[weak].z);
+
+			if (hx_pair_on_two_tracks(algo, i, j, drop))
+				continue;
+			if (dist >= 3 && (s32)hx_valley(algo, a, b) * 2 < weak_z)
+				continue;
+
+			saddle = hx_saddle(algo, a, b);
+			if (dist <= 2) {
+				need = max_t(s16, 80, weak_z * 20 / 100);
+				shallow = (weak_z - saddle < need);
+			}
+			if (dist <= 4) {
+				s32 dy = max_t(s32, 0, weak_z - saddle);
+				s32 lim = dist <= 2 ? 47 : 46;
+				s32 na = hx_peak_eff_nbr(a);
+				s32 nb = hx_peak_eff_nbr(b);
+
+				flat_blob =
+					(s64)na * weak_z * 10 >
+						(s64)max_t(s16, 1, a->z) *
+						(lim * weak_z + 20 * dy) ||
+					(s64)nb * weak_z * 10 >
+						(s64)max_t(s16, 1, b->z) *
+						(lim * weak_z + 20 * dy);
+			}
+			mr = (a->r + b->r) / 2;
+			mc = (a->c + b->c) / 2;
+			hold_active = hx_merge_hold_near(algo, mr, mc);
+			if (flat_blob && n_hits < HX_MERGE_HOLD_SLOTS) {
+				hit_r[n_hits] = mr;
+				hit_c[n_hits] = mc;
+				n_hits++;
+			}
+
+			if (shallow || flat_blob || (hold_active && dist <= r)) {
 				drop[weak] = true;
 				if (weak == i)
 					break;
 			}
 		}
 	}
+
+	hx_merge_hold_decay(algo);
+	for (k = 0; k < n_hits; k++)
+		hx_merge_hold_set(algo, hit_r[k], hit_c[k]);
 
 	for (i = 0; i < algo->peak_count; i++) {
 		if (drop[i])
@@ -1341,6 +1547,7 @@ void hx_detect_peaks(struct hx_algo *algo)
 			struct hx_peak peak;
 			int dr, dc;
 			s32 nbr_sum = 0;
+			u8 nbr_cnt = 0;
 
 			/* As in the service, it can only raise the threshold. */
 			if (c == 1 || c == HX_COLS - 2 || r == HX_ROWS - 1)
@@ -1356,9 +1563,15 @@ void hx_detect_peaks(struct hx_algo *algo)
 
 			for (dr = -1; dr <= 1; dr++)
 				for (dc = -1; dc <= 1; dc++) {
+					int nr = r + dr, nc = c + dc;
+
 					if (dr == 0 && dc == 0)
 						continue;
-					nbr_sum += hx_frame_at(algo, r + dr, c + dc);
+					if (nr < 0 || nr >= HX_ROWS ||
+					    nc < 0 || nc >= HX_COLS)
+						continue;
+					nbr_cnt++;
+					nbr_sum += hx_frame_at(algo, nr, nc);
 				}
 
 			peak = (struct hx_peak){
@@ -1366,6 +1579,7 @@ void hx_detect_peaks(struct hx_algo *algo)
 				.c         = c,
 				.z         = v,
 				.nbr_sum   = nbr_sum,
+				.nbr_cnt   = nbr_cnt,
 				.zone_area = zone->area,
 				.zone_id   = zone->id,
 			};
