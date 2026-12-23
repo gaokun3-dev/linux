@@ -2484,11 +2484,14 @@ static inline s64 hx_dist2_predicted(const struct input_mt_pos *a,
 	return (s64)dx * dx + (s64)dy * dy;
 }
 
-struct hx_match_candidate {
-	u8  track_idx;
-	u8  det_idx;
-	s64 dist2;
-};
+static inline s64 hx_dist2_pos(const struct input_mt_pos *a,
+			       const struct hx_track *b)
+{
+	s32 dx = a->x - b->x;
+	s32 dy = a->y - b->y;
+
+	return (s64)dx * dx + (s64)dy * dy;
+}
 
 static void hx_reset_track(struct hx_track *trk)
 {
@@ -2637,18 +2640,233 @@ static bool hx_row_ghost(struct hx_algo *algo, int det_cnt, int j)
 	return false;
 }
 
+static bool hx_pair_cost(const struct hx_track *trk,
+			 const struct input_mt_pos *det,
+			 s32 dist2_max, s64 *out_cost)
+{
+	s64 d2_pos = hx_dist2_pos(det, trk);
+	s64 base = max_t(s64, dist2_max, 0);
+
+	if (trk->debounce == 0 && trk->missed == 0) {
+		s64 d2_pred = hx_dist2_predicted(det, trk);
+		s64 d2 = min(d2_pos, d2_pred);
+		s64 r_base = int_sqrt64(base);
+		s64 spd = int_sqrt64((s64)trk->vx * trk->vx +
+				     (s64)trk->vy * trk->vy);
+		s64 r_gate = r_base + min(spd, r_base);
+
+		if (d2 > r_gate * r_gate)
+			return false;
+		if (d2_pos > 9 * base)
+			return false;
+		*out_cost = d2;
+		return true;
+	}
+	/* Missed or debouncing tracks stay strictly within base radius of actual pos. */
+	if (d2_pos > base)
+		return false;
+	*out_cost = d2_pos;
+	return true;
+}
+
+/*
+ * Maximum-cardinality minimum-cost bipartite matching (Hungarian algorithm)
+ * for n_trk <= HIMAX_MAX_TOUCH and n_det <= HIMAX_MAX_TOUCH.
+ * Dummy columns [n_det .. n_det + n_trk - 1] let any track remain unmatched
+ * at cost UNMATCH, strictly above any sum of valid edge costs.
+ */
+static void hx_hungarian_match(struct hx_algo *algo,
+			       const u8 *trks, int n_trk,
+			       const u8 *dets, int n_det,
+			       s32 dist2_max,
+			       int *assigned_det, s64 *assigned_cost)
+{
+	const s64 UNMATCH = 1LL << 40;
+	const s64 INF_COST = 1LL << 50;
+	int ncols = n_det + n_trk;
+	int i, j;
+
+	for (i = 0; i < n_trk; i++) {
+		assigned_det[i] = -1;
+		assigned_cost[i] = 0;
+	}
+	if (n_trk == 0 || n_det == 0)
+		return;
+
+	for (i = 0; i < n_trk; i++) {
+		for (j = 0; j < n_det; j++) {
+			s64 cost;
+
+			if (hx_pair_cost(&algo->tracks[trks[i]],
+					 &algo->contacts_pos_tmp[dets[j]],
+					 dist2_max, &cost))
+				algo->hung_cost[i][j] = cost;
+			else
+				algo->hung_cost[i][j] = INF_COST;
+		}
+		for (j = 0; j < n_trk; j++)
+			algo->hung_cost[i][n_det + j] = (i == j) ? UNMATCH : INF_COST;
+	}
+
+	memset(algo->hung_u, 0, sizeof(algo->hung_u));
+	memset(algo->hung_v, 0, sizeof(algo->hung_v));
+	memset(algo->hung_p, 0, sizeof(algo->hung_p));
+	memset(algo->hung_way, 0, sizeof(algo->hung_way));
+
+	for (i = 1; i <= n_trk; i++) {
+		int j0 = 0;
+
+		algo->hung_p[0] = i;
+		for (j = 0; j <= ncols; j++) {
+			algo->hung_minv[j] = INF_COST * 2;
+			algo->hung_used[j] = false;
+		}
+		do {
+			int i0 = algo->hung_p[j0], j1 = 0;
+			s64 delta = INF_COST * 2;
+
+			algo->hung_used[j0] = true;
+			for (j = 1; j <= ncols; j++) {
+				s64 cur;
+
+				if (algo->hung_used[j])
+					continue;
+				cur = algo->hung_cost[i0 - 1][j - 1] -
+				      algo->hung_u[i0] - algo->hung_v[j];
+				if (cur < algo->hung_minv[j]) {
+					algo->hung_minv[j] = cur;
+					algo->hung_way[j] = j0;
+				}
+				if (algo->hung_minv[j] < delta) {
+					delta = algo->hung_minv[j];
+					j1 = j;
+				}
+			}
+			if (!j1)
+				break;
+			for (j = 0; j <= ncols; j++) {
+				if (algo->hung_used[j]) {
+					algo->hung_u[algo->hung_p[j]] += delta;
+					algo->hung_v[j] -= delta;
+				} else {
+					algo->hung_minv[j] -= delta;
+				}
+			}
+			j0 = j1;
+		} while (algo->hung_p[j0] != 0);
+
+		do {
+			int j1 = algo->hung_way[j0];
+
+			algo->hung_p[j0] = algo->hung_p[j1];
+			j0 = j1;
+		} while (j0);
+	}
+
+	for (j = 1; j <= n_det; j++) {
+		int row = algo->hung_p[j];
+
+		if (row >= 1 && row <= n_trk &&
+		    algo->hung_cost[row - 1][j - 1] < UNMATCH) {
+			assigned_det[row - 1] = dets[j - 1];
+			assigned_cost[row - 1] = algo->hung_cost[row - 1][j - 1];
+		}
+	}
+}
+
+static void hx_apply_match(struct hx_algo *algo,
+			   struct input_mt_pos *det,
+			   int ti, int di, s64 d2,
+			   bool *track_matched, bool *det_used,
+			   u16 *jump_released)
+{
+	struct hx_track *trk = &algo->tracks[ti];
+
+	/* Jump detection: a detection that lands far from where this
+	 * track was heading is a finger swap, not a slide.  Release
+	 * the old slot and let the detection spawn a new track at a
+	 * *different* slot so that lift + press both appear in the
+	 * same SYN_REPORT (zero added latency).
+	 */
+	if (algo->track_jump_dist2 > 0 && trk->age >= 2 &&
+	    d2 > algo->track_jump_dist2) {
+		algo->stats.tracks_jump++;
+		hx_reset_track(trk);
+		*jump_released |= (1u << ti);
+		track_matched[ti] = true;
+		return;
+	}
+
+	trk->vx = det[di].x - trk->x;
+	trk->vy = det[di].y - trk->y;
+	if (algo->track_smoothing) {
+		trk->x = (trk->x * 3 + det[di].x) / 4;
+		trk->y = (trk->y * 3 + det[di].y) / 4;
+	} else {
+		trk->x = det[di].x;
+		trk->y = det[di].y;
+	}
+	trk->missed = 0;
+	if (di < algo->contact_count)
+		trk->signal_sum = algo->contacts[di].signal_sum;
+	trk->sig_peak = max(trk->sig_peak, trk->signal_sum);
+	if (trk->age < U8_MAX)
+		trk->age++;
+	if (trk->debounce > 0) {
+		trk->debounce--;
+		if (trk->debounce == 0) {
+			trk->anchor_x = trk->ref_x = trk->x;
+			trk->anchor_y = trk->ref_y = trk->y;
+			hx_filter_reset(trk);
+		}
+	} else if (trk->age == 2 && trk->anchored &&
+		   algo->track_tap_radius > 0) {
+		s64 ax = trk->x - trk->ref_x;
+		s64 ay = trk->y - trk->ref_y;
+		/* Positions span fewer than 4096 units: cap it there. */
+		s64 r2 = 2 * (s64)min_t(s32, algo->track_tap_radius, 4096);
+
+		/*
+		 * Reported in the frame it was born: the contact was
+		 * still growing then and its centroid moves a few
+		 * units more (median 9, 15% over 20 on the panel).
+		 * Keep reporting that first position but measure the
+		 * lock from here, where it has settled -- unless it
+		 * moved more than twice the radius, which is the
+		 * finger, not the contact.
+		 */
+		hx_filter_update(algo, trk);
+		if (ax * ax + ay * ay > r2 * r2) {
+			hx_track_unanchor(algo, trk);
+		} else {
+			trk->ref_x = trk->x;
+			trk->ref_y = trk->y;
+		}
+	} else {
+		hx_filter_update(algo, trk);
+		/* Released for good once it moves; also when the lock is off. */
+		if (trk->anchored && hx_track_left_anchor(algo, trk))
+			hx_track_unanchor(algo, trk);
+	}
+
+	track_matched[ti] = true;
+	det_used[di] = true;
+}
+
 void hx_track_contacts(struct hx_algo *algo,
 		       struct input_mt_pos *det, int det_cnt)
 {
 	bool det_used[HIMAX_MAX_TOUCH]     = { false };
 	bool track_matched[HIMAX_MAX_TOUCH] = { false };
+	s32  dist2_max = READ_ONCE(algo->track_dist2_max);
 	u16  jump_released = 0;  /* bitmask: slots freed by jump detection */
 	u16  freed = 0;          /* bitmask: slots freed this frame         */
 	u16  born = 0;           /* bitmask: slots started this frame       */
-	struct hx_match_candidate cand[HIMAX_MAX_TOUCH * HIMAX_MAX_TOUCH];
-	int cand_cnt = 0;
-	int i, j, k;
+	int i, j, k, pass;
 	u8 lost;
+
+	if (det_cnt > HIMAX_MAX_TOUCH)
+		det_cnt = HIMAX_MAX_TOUCH;
 
 	/*
 	 * A track reported as a palm last frame has served its purpose; one
@@ -2665,143 +2883,48 @@ void hx_track_contacts(struct hx_algo *algo,
 			track_matched[i] = true;
 	}
 
+	for (j = 0; j < det_cnt; j++)
+		algo->contacts_pos_tmp[j] = det[j];
+
 	/*
-	 * Build a candidate list of (track, detection) pairs within the
-	 * maximum allowed squared distance.
+	 * Match in three priority tiers so an unreported debouncing split-lobe
+	 * slot or a lingering missed slot cannot steal a detection from a live
+	 * reported finger.
 	 */
-	for (i = 0; i < HIMAX_MAX_TOUCH; i++) {
-		struct hx_track *trk = &algo->tracks[i];
+	for (pass = 0; pass < 3; pass++) {
+		u8 trks[HIMAX_MAX_TOUCH], dets[HIMAX_MAX_TOUCH];
+		int assigned[HIMAX_MAX_TOUCH];
+		s64 assigned_cost[HIMAX_MAX_TOUCH];
+		int nt = 0, nd = 0;
 
-		if (!trk->active || trk->palm)
-			continue;
+		for (i = 0; i < HIMAX_MAX_TOUCH; i++) {
+			const struct hx_track *trk = &algo->tracks[i];
 
-		for (j = 0; j < det_cnt; j++) {
-			s64 d2 = hx_dist2_predicted(&det[j], trk);
-
-			if (d2 > algo->track_dist2_max)
+			if (!trk->active || trk->palm || track_matched[i])
 				continue;
-
-			cand[cand_cnt].track_idx = i;
-			cand[cand_cnt].det_idx   = j;
-			cand[cand_cnt].dist2     = d2;
-			cand_cnt++;
+			if (pass == 0 && (trk->debounce != 0 || trk->missed != 0))
+				continue;
+			if (pass == 1 && (trk->debounce != 0 || trk->missed == 0))
+				continue;
+			if (pass == 2 && trk->debounce == 0)
+				continue;
+			trks[nt++] = i;
 		}
-	}
-
-	/* Selection-sort candidates by distance (max 100 entries). */
-	for (i = 0; i < cand_cnt; i++) {
-		int best = i;
-
-		for (j = i + 1; j < cand_cnt; j++) {
-			if (cand[j].dist2 < cand[best].dist2 ||
-			    (cand[j].dist2 == cand[best].dist2 &&
-			     cand[j].track_idx < cand[best].track_idx) ||
-			    (cand[j].dist2 == cand[best].dist2 &&
-			     cand[j].track_idx == cand[best].track_idx &&
-			     cand[j].det_idx < cand[best].det_idx))
-				best = j;
-		}
-		if (best != i)
-			swap(cand[i], cand[best]);
-	}
-
-	/* Greedy assignment: take the shortest-distance uncontested pair. */
-	for (k = 0; k < cand_cnt; k++) {
-		struct hx_match_candidate *m = &cand[k];
-		struct hx_track *trk;
-
-		if (track_matched[m->track_idx] || det_used[m->det_idx])
+		for (j = 0; j < det_cnt; j++)
+			if (!det_used[j])
+				dets[nd++] = j;
+		if (!nt || !nd)
 			continue;
 
-		trk = &algo->tracks[m->track_idx];
-		if (!trk->active || trk->palm)
-			continue;
-
-		/* Jump detection: a detection that lands far from where this
-		 * track was heading is a finger swap, not a slide.  Release
-		 * the old slot and let the detection spawn a new track at a
-		 * *different* slot so that lift + press both appear in the
-		 * same SYN_REPORT (zero added latency).
-		 *
-		 * The test is the deviation from the *predicted* position,
-		 * which is what m->dist2 already holds.  Comparing the raw
-		 * displacement instead makes the threshold a disguised speed
-		 * limit: a smooth slide faster than sqrt(track_jump_dist2)
-		 * units per frame trips it every frame, and because the
-		 * replacement track starts at debounce_base and is only
-		 * eligible again at age >= 2, it can never reach debounce 0.
-		 * The contact then stops being reported for as long as the
-		 * finger keeps moving that fast.  With the shipped 6400 that
-		 * limit was 80 units/frame -- about 1 m/s on this panel, well
-		 * inside normal flick-scrolling, and measured on the device as
-		 * one swipe arriving as ~15 separate contacts.
-		 */
-		if (algo->track_jump_dist2 > 0 && trk->age >= 2 &&
-		    m->dist2 > algo->track_jump_dist2) {
-			algo->stats.tracks_jump++;
-			hx_reset_track(trk);
-			jump_released |= (1u << m->track_idx);
-			track_matched[m->track_idx] = true;
-			/* det stays unused → picked up by new-slot logic */
-			continue;
+		hx_hungarian_match(algo, trks, nt, dets, nd, dist2_max,
+				   assigned, assigned_cost);
+		for (k = 0; k < nt; k++) {
+			if (assigned[k] < 0)
+				continue;
+			hx_apply_match(algo, det, trks[k], assigned[k],
+				       assigned_cost[k], track_matched,
+				       det_used, &jump_released);
 		}
-
-		/* Update position: smooth or direct. */
-		trk->vx = det[m->det_idx].x - trk->x;
-		trk->vy = det[m->det_idx].y - trk->y;
-		if (algo->track_smoothing) {
-			trk->x = (trk->x * 3 + det[m->det_idx].x) / 4;
-			trk->y = (trk->y * 3 + det[m->det_idx].y) / 4;
-		} else {
-			trk->x = det[m->det_idx].x;
-			trk->y = det[m->det_idx].y;
-		}
-		trk->missed = 0;
-		if (m->det_idx < algo->contact_count)
-			trk->signal_sum = algo->contacts[m->det_idx].signal_sum;
-		trk->sig_peak = max(trk->sig_peak, trk->signal_sum);
-		if (trk->age < U8_MAX)
-			trk->age++;
-		if (trk->debounce > 0) {
-			trk->debounce--;
-			/* Reported from now on: this is the down position. */
-			if (trk->debounce == 0) {
-				trk->anchor_x = trk->ref_x = trk->x;
-				trk->anchor_y = trk->ref_y = trk->y;
-				hx_filter_reset(trk);
-			}
-		} else if (trk->age == 2 && trk->anchored &&
-			   algo->track_tap_radius > 0) {
-			s64 ax = trk->x - trk->ref_x;
-			s64 ay = trk->y - trk->ref_y;
-			/* Positions span fewer than 4096 units: cap it there. */
-			s64 r2 = 2 * (s64)min_t(s32, algo->track_tap_radius, 4096);
-
-			/*
-			 * Reported in the frame it was born: the contact was
-			 * still growing then and its centroid moves a few
-			 * units more (median 9, 15% over 20 on the panel).
-			 * Keep reporting that first position but measure the
-			 * lock from here, where it has settled -- unless it
-			 * moved more than twice the radius, which is the
-			 * finger, not the contact.
-			 */
-			hx_filter_update(algo, trk);
-			if (ax * ax + ay * ay > r2 * r2) {
-				hx_track_unanchor(algo, trk);
-			} else {
-				trk->ref_x = trk->x;
-				trk->ref_y = trk->y;
-			}
-		} else {
-			hx_filter_update(algo, trk);
-			/* Released for good once it moves; also when the lock is off. */
-			if (trk->anchored && hx_track_left_anchor(algo, trk))
-				hx_track_unanchor(algo, trk);
-		}
-
-		track_matched[m->track_idx] = true;
-		det_used[m->det_idx]        = true;
 	}
 
 	/*
