@@ -24,20 +24,33 @@
  * Default tracking constants — exposed through hx_algo fields so they can
  * be overridden at runtime via sysfs without reloading the module.
  *
- * A contact within sqrt(HIMAX_TRACK_MATCH_DIST2) of a track's predicted
- * position (1 unit = 0.104 mm) is taken as the same finger.  A finger stays
+ * A contact within HIMAX_TRACK_MATCH_RADIUS pixels (scaled by coord_scale;
+ * 1 px = 0.104 mm) of a track is taken as the same finger.  A finger stays
  * within about 6 mm of the prediction from one frame to the next; a wider
  * radius lets a finger landing near one that has just lifted (whose track
  * lingers for HIMAX_TRACK_LOST_FRAMES) take over that track, and the tap is
  * lost.
  */
-#define HIMAX_TRACK_MATCH_DIST2   (115 * 115)
+#define HIMAX_TRACK_MATCH_RADIUS  115
 #define HIMAX_TRACK_LOST_FRAMES   3
 #define HIMAX_NEW_TOUCH_DEBOUNCE  2
 
 /* ======================================================================== */
 /* Initialisation                                                            */
 /* ======================================================================== */
+
+void hx_algo_set_coord_scale(struct hx_algo *algo, u8 scale)
+{
+	s32 s = (scale == 10) ? 10 : 1;
+
+	algo->coord_scale = s;
+	algo->track_dist2_max = (HIMAX_TRACK_MATCH_RADIUS * s) *
+				(HIMAX_TRACK_MATCH_RADIUS * s);
+	algo->track_tap_radius = 20 * s;   /* ~2 mm */
+	algo->track_tap_speed = 15 * s;    /* ~1.5 mm in one frame */
+	algo->track_tap_hard = 22 * s;     /* ~2.3 mm */
+	algo->track_filter_beta = 30 / s;
+}
 
 void hx_algo_init_defaults(struct hx_algo *algo)
 {
@@ -83,7 +96,6 @@ void hx_algo_init_defaults(struct hx_algo *algo)
 	algo->edge_comp_mode   = 0;
 	algo->edge_peak_mode   = 0;
 	algo->zone_split       = true;
-	algo->track_dist2_max   = HIMAX_TRACK_MATCH_DIST2;
 	algo->track_lost_frames = HIMAX_TRACK_LOST_FRAMES;
 	algo->track_fw_lost_frames = 1;   /* a lone wrong flag must not cut a touch */
 	algo->debounce_base     = HIMAX_NEW_TOUCH_DEBOUNCE;
@@ -94,15 +106,12 @@ void hx_algo_init_defaults(struct hx_algo *algo)
 	algo->track_active_guard   = true;
 	algo->track_start_debounce = 2;
 	algo->track_jump_dist2     = 0;  /* disabled by default */
-	algo->track_tap_radius     = 20;   /* ~2 mm */
-	algo->track_tap_speed      = 15;   /* ~1.5 mm in one frame */
-	algo->track_tap_hard       = 22;   /* ~2.3 mm */
 	algo->track_tap_fall       = 50;
 	algo->track_tap_floor      = 35;
 	algo->track_tap_snap       = true;
 	algo->track_filter_mincutoff = 1000;  /* 1 Hz at rest */
-	algo->track_filter_beta      = 30;
 	algo->track_filter_dcutoff   = 30000;
+	hx_algo_set_coord_scale(algo, 1);
 	algo->idle_ms                = 3000;
 }
 
@@ -936,15 +945,19 @@ static bool hx_near_palm(const struct hx_algo *algo, int r, int c)
 }
 
 /* Grid cell under a track; inverse of the mapping in hx_expand_and_resolve(). */
-static void hx_track_cell_xy(s32 x, s32 y, int *r, int *c)
+static void hx_track_cell_xy(const struct hx_algo *algo, s32 x, s32 y,
+			     int *r, int *c)
 {
-	*c = clamp_t(int, (x * 6) >> 8, 0, HX_COLS - 1);
-	*r = clamp_t(int, ((y * 32) / 5) >> 8, 0, HX_ROWS - 1);
+	s32 s = algo->coord_scale ?: 1;
+
+	*c = clamp_t(int, (x * 6 / s) >> 8, 0, HX_COLS - 1);
+	*r = clamp_t(int, (y * 32 / (5 * s)) >> 8, 0, HX_ROWS - 1);
 }
 
-static void hx_track_cell(const struct hx_track *trk, int *r, int *c)
+static void hx_track_cell(const struct hx_algo *algo,
+			  const struct hx_track *trk, int *r, int *c)
 {
-	hx_track_cell_xy(trk->x, trk->y, r, c);
+	hx_track_cell_xy(algo, trk->x, trk->y, r, c);
 }
 
 /*
@@ -970,7 +983,7 @@ static bool hx_near_established(const struct hx_algo *algo, int r, int c)
 
 		if (!hx_established(algo, trk))
 			continue;
-		hx_track_cell(trk, &tr, &tc);
+		hx_track_cell(algo, trk, &tr, &tc);
 		if (abs(tr - r) <= 2 && abs(tc - c) <= 2)
 			return true;
 	}
@@ -1032,7 +1045,7 @@ void hx_hand_update(struct hx_algo *algo)
 
 				if (!hx_established(algo, &algo->tracks[j]))
 					continue;
-				hx_track_cell(&algo->tracks[j], &tr, &tc);
+				hx_track_cell(algo, &algo->tracks[j], &tr, &tc);
 				keep = algo->zone_of[tr * HX_COLS + tc] == z->id;
 			}
 			if (!keep)
@@ -1097,7 +1110,7 @@ void hx_hand_filter(struct hx_algo *algo)
 
 		if (!trk->active || trk->palm)
 			continue;
-		hx_track_cell(trk, &r, &c);
+		hx_track_cell(algo, trk, &r, &c);
 		if (landing && trk->age <= algo->hand_land_frames &&
 		    hx_near_palm(algo, r, c)) {
 			land = true;
@@ -1303,8 +1316,9 @@ static bool hx_pair_on_two_tracks(const struct hx_algo *algo,
 		if (!trk->active || trk->palm || trk->debounce ||
 		    trk->age < 2)
 			continue;
-		hx_track_cell(trk, &tr, &tc);
-		hx_track_cell_xy(trk->x + trk->vx, trk->y + trk->vy, &pr, &pc);
+		hx_track_cell(algo, trk, &tr, &tc);
+		hx_track_cell_xy(algo, trk->x + trk->vx, trk->y + trk->vy,
+				 &pr, &pc);
 
 		da = min(max(abs(tr - a->r), abs(tc - a->c)),
 			 max(abs(pr - a->r), abs(pc - a->c)));
@@ -2449,19 +2463,23 @@ void hx_expand_and_resolve(struct hx_algo *algo,
 	}
 
 out:
-	/* Convert Q8.8 grid coordinates to output space matching rxtx2xy:
-	 *   x = ct->x / 6       (maps to [~21, ~2539])
-	 *   y = 5 * ct->y / 32  (maps to [~20, ~1580])
-	 * This matches the coordinate range the DT/touchscreen_properties
-	 * are calibrated for.
+	/* Convert Q8.8 grid coordinates to output space (1 px or 0.1 px units):
+	 *   x = ct->x * scale / 6
+	 *   y = 5 * ct->y * scale / 32
+	 * Matching touchscreen-size-x/y = <2560>/<1600> (scale 1) or
+	 * <25600>/<16000> (scale 10).
 	 */
 	algo->stats.contacts += algo->contact_count;
 	*cnt = algo->contact_count;
-	for (i = 0; i < *cnt; i++) {
-		struct hx_contact *ct = &algo->contacts[i];
+	{
+		s32 s = algo->coord_scale ?: 1;
 
-		pos[i].x = clamp_val((s32)(ct->x / 6), 0, SZ_64K - 1);
-		pos[i].y = clamp_val((s32)(5 * ct->y / 32), 0, SZ_64K - 1);
+		for (i = 0; i < *cnt; i++) {
+			struct hx_contact *ct = &algo->contacts[i];
+
+			pos[i].x = clamp_val(ct->x * s / 6, 0, S16_MAX);
+			pos[i].y = clamp_val(5 * ct->y * s / 32, 0, S16_MAX);
+		}
 	}
 }
 
@@ -2584,8 +2602,8 @@ static bool hx_track_left_anchor(const struct hx_algo *algo,
 	s64 ay = trk->y - trk->ref_y;
 	s64 d2 = ax * ax + ay * ay;
 	s64 r = algo->track_tap_radius;
-	/* Positions span fewer than 4096 units: cap it there, so 4 * hard^2 fits. */
-	s64 hard = min_t(s64, max_t(s64, algo->track_tap_hard, r), 4096);
+	s64 max_r = 4096LL * (algo->coord_scale ?: 1);
+	s64 hard = min_t(s64, max_t(s64, algo->track_tap_hard, r), max_r);
 	s64 v = algo->track_tap_speed;
 
 	if (r <= 0)
@@ -2823,8 +2841,8 @@ static void hx_apply_match(struct hx_algo *algo,
 		   algo->track_tap_radius > 0) {
 		s64 ax = trk->x - trk->ref_x;
 		s64 ay = trk->y - trk->ref_y;
-		/* Positions span fewer than 4096 units: cap it there. */
-		s64 r2 = 2 * (s64)min_t(s32, algo->track_tap_radius, 4096);
+		s64 max_r = 4096LL * (algo->coord_scale ?: 1);
+		s64 r2 = 2 * min_t(s64, algo->track_tap_radius, max_r);
 
 		/*
 		 * Reported in the frame it was born: the contact was
