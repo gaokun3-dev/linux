@@ -770,7 +770,7 @@ int ath11k_dp_tx_send_reo_cmd(struct ath11k_base *ab, struct dp_rx_tid *rx_tid,
 					 enum hal_reo_cmd_status))
 {
 	struct ath11k_dp *dp = &ab->dp;
-	struct dp_reo_cmd *dp_cmd;
+	struct dp_reo_cmd *dp_cmd = NULL;
 	struct hal_srng *cmd_ring;
 	int cmd_num;
 
@@ -778,37 +778,36 @@ int ath11k_dp_tx_send_reo_cmd(struct ath11k_base *ab, struct dp_rx_tid *rx_tid,
 		return -ESHUTDOWN;
 
 	cmd_ring = &ab->hal.srng_list[dp->reo_cmd_ring.ring_id];
+	if (cb) {
+		dp_cmd = kzalloc_obj(*dp_cmd, GFP_ATOMIC);
+		if (!dp_cmd)
+			return -ENOMEM;
+
+		memcpy(&dp_cmd->data, rx_tid, sizeof(*rx_tid));
+		dp_cmd->handler = cb;
+
+		/* The status ring can complete the command as soon as the
+		 * head pointer is published. Serialize lookup with submission.
+		 */
+		spin_lock_bh(&dp->reo_cmd_lock);
+	}
+
 	cmd_num = ath11k_hal_reo_cmd_send(ab, cmd_ring, type, cmd);
+	if (dp_cmd) {
+		if (cmd_num > 0) {
+			dp_cmd->cmd_num = cmd_num;
+			list_add_tail(&dp_cmd->list, &dp->reo_cmd_list);
+		} else {
+			kfree(dp_cmd);
+		}
+		spin_unlock_bh(&dp->reo_cmd_lock);
+	}
 
-	/* cmd_num should start from 1, during failure return the error code */
-	if (cmd_num < 0)
-		return cmd_num;
-
-	/* reo cmd ring descriptors has cmd_num starting from 1 */
-	if (cmd_num == 0)
+	/* REO command numbers start at one. */
+	if (!cmd_num)
 		return -EINVAL;
 
-	if (!cb)
-		return 0;
-
-	/* Can this be optimized so that we keep the pending command list only
-	 * for tid delete command to free up the resource on the command status
-	 * indication?
-	 */
-	dp_cmd = kzalloc_obj(*dp_cmd, GFP_ATOMIC);
-
-	if (!dp_cmd)
-		return -ENOMEM;
-
-	memcpy(&dp_cmd->data, rx_tid, sizeof(struct dp_rx_tid));
-	dp_cmd->cmd_num = cmd_num;
-	dp_cmd->handler = cb;
-
-	spin_lock_bh(&dp->reo_cmd_lock);
-	list_add_tail(&dp_cmd->list, &dp->reo_cmd_list);
-	spin_unlock_bh(&dp->reo_cmd_lock);
-
-	return 0;
+	return cmd_num < 0 ? cmd_num : 0;
 }
 
 static int

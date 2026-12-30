@@ -4410,6 +4410,11 @@ void ath11k_dp_process_reo_status(struct ath11k_base *ab)
 			cmd->handler(dp, (void *)&cmd->data,
 				     reo_status.uniform_hdr.cmd_status);
 			kfree(cmd);
+		} else if (tag == HAL_REO_UPDATE_RX_REO_QUEUE_STATUS &&
+			   reo_status.uniform_hdr.cmd_status != HAL_REO_CMD_SUCCESS) {
+			ath11k_warn(ab, "REO queue update %u failed, status %u\n",
+				    reo_status.uniform_hdr.cmd_num,
+				    reo_status.uniform_hdr.cmd_status);
 		}
 
 		found = false;
