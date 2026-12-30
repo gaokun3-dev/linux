@@ -1965,6 +1965,22 @@ static int qca_setup(struct hci_uart *hu)
 	/* Patch downloading has to be done without IBS mode */
 	set_bit(QCA_IBS_DISABLED, &qca->flags);
 
+	/*
+	 * serdev keeps qca_data across HCI close/open. A controller that
+	 * lost power cannot acknowledge the previous boot's WAKE_IND.
+	 * Drain the worker before its timers so the first command after
+	 * firmware download starts a fresh handshake.
+	 */
+	if (hci_test_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP)) {
+		cancel_work_sync(&qca->ws_awake_device);
+		spin_lock_irq(&qca->hci_ibs_lock);
+		qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
+		spin_unlock_irq(&qca->hci_ibs_lock);
+
+		timer_delete_sync(&qca->wake_retrans_timer);
+		timer_delete_sync(&qca->tx_idle_timer);
+	}
+
 	/* Enable controller to do both LE scan and BR/EDR inquiry
 	 * simultaneously.
 	 */
