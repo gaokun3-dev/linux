@@ -7831,7 +7831,7 @@ ath11k_mac_change_chanctx_fill_iter(void *data, u8 *mac,
 	arg->next_vif++;
 }
 
-static void
+static int
 ath11k_mac_update_vif_chan(struct ath11k *ar,
 			   struct ieee80211_vif_chanctx_switch *vifs,
 			   int n_vifs)
@@ -7853,8 +7853,10 @@ ath11k_mac_update_vif_chan(struct ath11k *ar,
 	for (i = 0; i < n_vifs; i++) {
 		arvif = ath11k_vif_to_arvif(vifs[i].vif);
 
-		if (WARN_ON(!arvif->is_started))
-			continue;
+		if (WARN_ON(!arvif->is_started)) {
+			ret = -EINVAL;
+			goto failed;
+		}
 
 		/* change_chanctx can be called even before vdev_up from
 		 * ieee80211_start_ap->ieee80211_vif_use_channel->
@@ -7868,20 +7870,22 @@ ath11k_mac_update_vif_chan(struct ath11k *ar,
 			if (ret) {
 				ath11k_warn(ab, "failed to restart vdev %d: %d\n",
 					    arvif->vdev_id, ret);
-				continue;
+				goto failed;
 			}
 		} else {
 			ret = ath11k_mac_vdev_stop(arvif);
 			if (ret) {
 				ath11k_warn(ab, "failed to stop vdev %d: %d\n",
 					    arvif->vdev_id, ret);
-				continue;
+				goto failed;
 			}
 
 			ret = ath11k_mac_vdev_start(arvif, vifs[i].new_ctx);
-			if (ret)
+			if (ret) {
 				ath11k_warn(ab, "failed to start vdev %d: %d\n",
 					    arvif->vdev_id, ret);
+				goto failed;
+			}
 
 			continue;
 		}
@@ -7900,8 +7904,18 @@ ath11k_mac_update_vif_chan(struct ath11k *ar,
 		if (ret) {
 			ath11k_warn(ab, "failed to bring vdev up %d: %d\n",
 				    arvif->vdev_id, ret);
-			continue;
+			goto failed;
 		}
+		continue;
+
+failed:
+		/* Only a single switch can be rejected without rolling back
+		 * other vifs. In-place updates have no error return at all.
+		 */
+		if (n_vifs == 1 && vifs[i].old_ctx != vifs[i].new_ctx)
+			return ret;
+		if (arvif->is_up && arvif->vif->type == NL80211_IFTYPE_STATION)
+			ieee80211_connection_loss(arvif->vif);
 	}
 
 	/* Restart the internal monitor vdev on new channel */
@@ -7911,16 +7925,18 @@ ath11k_mac_update_vif_chan(struct ath11k *ar,
 		if (ret) {
 			ath11k_warn(ar->ab, "failed to stop monitor during vif channel update: %d",
 				    ret);
-			return;
+			return 0;
 		}
 
 		ret = ath11k_mac_monitor_start(ar);
 		if (ret) {
 			ath11k_warn(ar->ab, "failed to start monitor during vif channel update: %d",
 				    ret);
-			return;
+			return 0;
 		}
 	}
+
+	return 0;
 }
 
 static void
@@ -8610,17 +8626,18 @@ ath11k_mac_op_switch_vif_chanctx(struct ieee80211_hw *hw,
 				 enum ieee80211_chanctx_switch_mode mode)
 {
 	struct ath11k *ar = hw->priv;
+	int ret;
 
 	mutex_lock(&ar->conf_mutex);
 
 	ath11k_dbg(ar->ab, ATH11K_DBG_MAC,
 		   "chanctx switch n_vifs %d mode %d\n",
 		   n_vifs, mode);
-	ath11k_mac_update_vif_chan(ar, vifs, n_vifs);
+	ret = ath11k_mac_update_vif_chan(ar, vifs, n_vifs);
 
 	mutex_unlock(&ar->conf_mutex);
 
-	return 0;
+	return ret;
 }
 
 static int
